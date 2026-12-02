@@ -8,7 +8,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg curl ca-
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY package.json ./
-COPY server.js lib/ scripts/ ./
+COPY server.js ./
+COPY lib/ ./lib/
+COPY scripts/ ./scripts/
 COPY scripts/download-voices.sh ./scripts/
 RUN chmod +x scripts/download-voices.sh && ./scripts/download-voices.sh
 ENV NODE_ENV=production PIPER_BIN=./bin/piper VOICE_DIR=./voices
