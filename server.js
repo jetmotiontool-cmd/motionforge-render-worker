@@ -31,7 +31,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { listVoices, listVoicePools, getVoice } from './lib/voices.js';
-import { createJob, getJob, updateJob, listJobs, sweepExpired, startSweeper, jobPath, EXPIRY_MS } from './lib/jobs.js';
+import { createJob, getJob, updateJob, listJobs, sweepExpired, startSweeper, failOrphanedJobs, jobPath, EXPIRY_MS } from './lib/jobs.js';
 import { renderJob, MAX_WORDS } from './lib/render.js';
 
 const PORT = Number(process.env.PORT || 3000);
@@ -217,6 +217,8 @@ const server = http.createServer(async (req, res) => {
 });
 
 startSweeper();
+const orphanedFailed = failOrphanedJobs();
+if (orphanedFailed > 0) console.log(`startup: marked ${orphanedFailed} orphaned mid-render job(s) as failed`);
 server.listen(PORT, () => {
   console.log(`motionforge-render-worker listening on :${PORT} (free tier: 1 render at a time, 48h expiry)`);
   if (!API_KEY) console.log('WARNING: RENDER_API_KEY is not set — /render is open to anyone with the URL. Set it in the Render dashboard.');
