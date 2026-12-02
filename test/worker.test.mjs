@@ -1,0 +1,376 @@
+// Live tests — small, no rendering. Run with: npm test
+// The Openverse test hits the real API (1 call, anonymous, no key).
+// If the network / API is unavailable the test fails loudly instead of
+// inventing a result.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { searchImages, sortImagesByPreference, MIN_PREFERRED_WIDTH, topicKeywords, relevanceScore, downloadImageWithRetry } from '../lib/openverse.js';
+import { listVoices, getVoice } from '../lib/voices.js';
+import { splitShots, shotDurationSeconds, buildSrt, splitPhrases, wrapPhrase, buildCaptionEntries, buildKaraokeWindows, karaokeAss, assColour, KARAOKE_WINDOW_WORDS, MIN_BRIGHTNESS, isBrightEnough, brightnessEq, pickBrightImages, measureMeanBrightness, isFaceMode, faceZoomFilter, FACE_ZOOM_MAX, FACE_ZOOM_PER_SHOT, FACE_ZOOM_PULSE, isGifBuffer, isGifFile, segmentInputArgs } from '../lib/render.js';
+
+/** Mean absolute pixel difference between two same-size images (0 = identical). */
+function meanAbsFrameDiff(a, b) {
+  const buf = execFileSync('ffmpeg', ['-v', 'error', '-i', a, '-i', b, '-filter_complex', 'blend=all_mode=difference,scale=1:1,format=gray', '-f', 'rawvideo', '-'], { encoding: 'buffer', maxBuffer: 10 * 1024 * 1024 });
+  return buf.length >= 1 ? buf[0] : null;
+}
+
+test('openverse: "printing press history" returns real openly-licensed images', async () => {
+  const { images, resultCount } = await searchImages('printing press history', 5);
+  assert.ok(resultCount > 0, 'expected resultCount > 0');
+  assert.ok(images.length > 0, 'expected at least one image');
+  for (const img of images) {
+    assert.match(img.url, /^https?:\/\//);
+    assert.ok(img.license, 'every image must carry a licence');
+    assert.ok(img.attribution, 'every image must carry attribution');
+  }
+  console.log(`  openverse: result_count=${resultCount}, got ${images.length} images, first licence=${images[0].license}`);
+});
+
+test('voices: 6 default Clean 100 roles + 6 optional LibriTTS-R roles, default unchanged', () => {
+  const voices = listVoices();
+  assert.equal(voices.length, 12);
+  const defaults = voices.filter((v) => !v.optional);
+  const optional = voices.filter((v) => v.optional);
+  assert.equal(defaults.length, 6);
+  assert.equal(optional.length, 6);
+  for (const v of defaults) {
+    assert.equal(v.pool, 'clean100');
+    assert.equal(v.model, 'en_US-clean100-medium');
+    assert.equal(v.verifiedByListening, false);
+    assert.ok(getVoice(v.id), `getVoice(${v.id}) must resolve`);
+  }
+  for (const v of optional) {
+    assert.equal(v.pool, 'libritts-r');
+    assert.equal(v.poolLabel, 'LibriTTS-R (optional, user accepts copyright responsibility)');
+    assert.equal(v.model, 'en_US-libritts_r-medium');
+    assert.ok(v.speaker >= 0 && v.speaker <= 903, `optional speaker ${v.speaker} out of 0-903 range`);
+    assert.equal(v.verifiedByListening, false);
+    assert.ok(getVoice(v.id), `getVoice(${v.id}) must resolve`);
+  }
+  assert.equal(new Set(optional.map((v) => v.speaker)).size, 6, 'optional speakers must be distinct');
+  assert.equal(getVoice('documentary-male').speaker, 118);
+  assert.equal(getVoice('documentary-male').model, 'en_US-clean100-medium');
+  assert.equal(getVoice('libritts-documentary-male').speaker, 0);
+  assert.equal(getVoice('libritts-documentary-male').model, 'en_US-libritts_r-medium');
+  assert.equal(getVoice('no-such-voice'), null);
+  // Default (no voiceId) is still the Clean 100 documentary voice.
+  assert.equal(getVoice(null).id, 'documentary-male');
+});
+
+test('openverse preference: >=1200px wide first, then wider, landscape before portrait', () => {
+  assert.equal(MIN_PREFERRED_WIDTH, 1200);
+  const sorted = sortImagesByPreference([
+    { url: 'a', width: 314, height: 500 },   // small portrait (the old bug case)
+    { url: 'b', width: 226, height: 240 },   // small near-square
+    { url: 'c', width: 1024, height: 768 },  // large landscape, still below 1200
+    { url: 'd', width: 900, height: 1200 },  // large portrait, still below 1200
+    { url: 'e', width: 0, height: 0 },       // unknown dimensions
+    { url: 'f', width: 1600, height: 900 },  // 1080p-ready landscape
+  ]);
+  assert.deepEqual(sorted.map((i) => i.url), ['f', 'c', 'd', 'a', 'b', 'e']);
+});
+
+test('openverse preference: downloadable filesize first (<=5 MB, then unknown, then over-limit)', () => {
+  const sorted = sortImagesByPreference([
+    { url: 'huge', width: 6000, height: 4000, filesize: 9469952 },  // widest, but over the 5 MB download limit
+    { url: 'unknown', width: 1632, height: 1232, filesize: null },  // unknown size: fallback only
+    { url: 'small', width: 1500, height: 998, filesize: 560346 },   // downloadable, 1500 px
+    { url: 'mid', width: 3456, height: 2304, filesize: 2630543 },   // downloadable, wider
+  ]);
+  assert.deepEqual(sorted.map((i) => i.url), ['mid', 'small', 'unknown', 'huge']);
+});
+
+test('openverse relevance: substring matches do not score ("pressed" is not "press")', () => {
+  assert.equal(
+    relevanceScore({ title: 'Heisey glass (1233 Pressed Diamond dish)', tags: ['pressed', 'glass'] }, ['printing', 'press']),
+    0,
+  );
+  assert.ok(
+    relevanceScore({ title: 'Printing press in the workshop', tags: ['printing'] }, ['printing', 'press']) > 0,
+  );
+});
+
+test('openverse search: generic topic words are dropped from the query', async () => {
+  let seenUrl = '';
+  const stub = async (url) => {
+    seenUrl = String(url);
+    return { status: 200, ok: true, json: async () => ({ result_count: 0, results: [] }) };
+  };
+  // count 7 avoids the live test's cached "printing press::5" entry.
+  await searchImages('printing press history', 7, { fetchFn: stub });
+  assert.ok(seenUrl.includes('q=printing%20press'), `query should be "printing press", got ${seenUrl}`);
+  assert.ok(!seenUrl.includes('history'), `query must not contain "history": ${seenUrl}`);
+  assert.ok(seenUrl.includes('size=large'), 'query must ask for large images');
+  assert.ok(seenUrl.includes('aspect_ratio=wide'), 'query must ask for wide images');
+});
+
+test('openverse download retry: succeeds after transient failures, throws after 3 attempts', async () => {
+  let calls = 0;
+  const flaky = async () => {
+    calls++;
+    if (calls < 3) throw new Error('socket hang up');
+    return { status: 200, ok: true, headers: new Map([['content-type', 'image/jpeg']]), arrayBuffer: async () => new Uint8Array(1500).buffer };
+  };
+  const buf = await downloadImageWithRetry('https://example.com/a.jpg', { fetchFn: flaky, attempts: 3, baseDelayMs: 1 });
+  assert.equal(calls, 3);
+  assert.equal(buf.length, 1500);
+  let dead = 0;
+  const deadFn = async () => { dead++; throw new Error('ECONNRESET'); };
+  await assert.rejects(
+    () => downloadImageWithRetry('https://example.com/b.jpg', { fetchFn: deadFn, attempts: 3, baseDelayMs: 1 }),
+    /ECONNRESET/,
+  );
+  assert.equal(dead, 3);
+});
+
+test('captions: phrases are short (<=11 words) and wrap to <=2 lines of <=42 chars', () => {
+  const shot = 'The printing press changed the world. In fourteen fifty, Johannes Gutenberg printed the first books with movable type, and ideas that once took months to copy by hand could now travel across Europe in weeks.';
+  const phrases = splitPhrases(shot);
+  assert.ok(phrases.length >= 3, `expected >=3 phrases, got ${phrases.length}: ${JSON.stringify(phrases)}`);
+  assert.equal(phrases[0], 'The printing press changed the world.');
+  for (const p of phrases) {
+    const words = p.split(/\s+/).length;
+    assert.ok(words >= 4 && words <= 11, `phrase ${words} words out of 4-11: "${p}"`);
+    const wrapped = wrapPhrase(p);
+    assert.ok(wrapped, `phrase must wrap to <=2 lines: "${p}"`);
+    for (const line of wrapped.split('\n')) {
+      assert.ok(line.length <= 42, `caption line ${line.length} chars > 42: "${line}"`);
+    }
+  }
+  // Phrase entries are sequential, non-overlapping, and cover the shot.
+  const entries = buildCaptionEntries([shot]);
+  assert.ok(entries.length === phrases.length, `entries ${entries.length} != phrases ${phrases.length}`);
+  for (let i = 0; i < entries.length; i++) {
+    assert.ok(entries[i].end > entries[i].start, 'entry must have positive duration');
+    if (i > 0) assert.ok(entries[i].start >= entries[i - 1].end - 0.001, 'entries must not overlap');
+    assert.ok(entries[i].text.split('\n').length <= 2, 'entry must be <=2 lines');
+  }
+  const srt = buildSrt([shot]);
+  assert.ok(!srt.includes(shot), 'SRT must not contain the whole shot text at once');
+  assert.ok(srt.includes('The printing press changed the world.'));
+  // Scaling rescales timings (Piper speaks faster than 150 wpm).
+  const scaled = buildCaptionEntries([shot], 0.85);
+  assert.ok(Math.abs(scaled[scaled.length - 1].end - entries[entries.length - 1].end * 0.85) < 0.01, 'scale must rescale end times');
+});
+
+test('karaoke captions: 4-word windows, one gold word per line, no black bar (JetMotion documentary style)', () => {
+  assert.equal(KARAOKE_WINDOW_WORDS, 4);
+  assert.equal(assColour('#FFD700'), '&H0000D7FF&');
+  assert.equal(assColour('#FF0000'), '&H000000FF&');
+  const shot = 'The printing press changed the world. In fourteen fifty, Johannes Gutenberg printed the first books with movable type.';
+  const windows = buildKaraokeWindows([shot]);
+  assert.ok(windows.length >= 4, `expected >=4 windows, got ${windows.length}`);
+  for (const w of windows) {
+    assert.ok(w.words.length >= 1 && w.words.length <= 4, `window ${w.words.length} words out of 1-4`);
+    assert.ok(w.end > w.start, 'window must have positive duration');
+  }
+  assert.ok(Math.abs(windows[0].start) < 0.001, 'first window starts at 0');
+  for (let i = 1; i < windows.length; i++) {
+    assert.ok(Math.abs(windows[i].start - windows[i - 1].end) < 0.001, 'windows must be sequential, no gaps');
+  }
+  const ass = karaokeAss([shot]);
+  // No black bar anywhere: no drawbox, no opaque-box style.
+  assert.ok(!ass.toLowerCase().includes('drawbox'), 'karaoke .ass must not use a black bar');
+  assert.ok(!ass.includes('BorderStyle=3'), 'karaoke .ass must not use an opaque box style');
+  // One Dialogue line per word; each line shows its 4-word window with
+  // exactly ONE gold override (the active word) and the rest uncoloured.
+  const dialogues = ass.split('\n').filter((l) => l.startsWith('Dialogue:'));
+  const totalWords = shot.split(/\s+/).filter(Boolean).length;
+  assert.equal(dialogues.length, totalWords, `one Dialogue per word: ${dialogues.length} != ${totalWords}`);
+  for (const d of dialogues) {
+    const gold = (d.match(/\\1c&H0000D7FF&/g) || []).length;
+    assert.equal(gold, 1, `each line must highlight exactly one word gold: "${d}"`);
+    assert.ok(!d.includes('\\k'), 'single-word highlight must not use a \\k karaoke sweep');
+  }
+  // First line highlights "The", second "printing" — word-by-word advance.
+  assert.ok(dialogues[0].includes('{\\1c&H0000D7FF&}The{\\1c&H00E8E8E8&} printing press changed'));
+  assert.ok(dialogues[1].includes('The {\\1c&H0000D7FF&}printing{\\1c&H00E8E8E8&} press changed'));
+  // Timings scale with the narration (Piper speaks faster than 150 wpm).
+  const scaled = buildKaraokeWindows([shot], 0.85);
+  assert.ok(Math.abs(scaled[scaled.length - 1].end - windows[windows.length - 1].end * 0.85) < 0.01, 'scale must rescale end times');
+  // Red accent (Liz Cheney video) swaps the highlight colour only.
+  assert.ok(karaokeAss([shot], 1, '#FF0000').includes('\\1c&H000000FF&}'));
+});
+
+test('openverse relevance: press photos beat temple/portrait results for "printing press history"', () => {
+  assert.deepEqual(topicKeywords('printing press history'), ['printing', 'press']);
+  const press = { url: 'p', title: 'Harry Phillips and staff at his printing press c1912', tags: ['history', 'printing', 'press'], width: 1024, height: 846 };
+  const smallPress = { url: 's', title: 'Information technology and revolution', tags: ['gutenberg', 'press', 'printing'], width: 314, height: 500 };
+  const temple = { url: 't', title: 'Airavateswarar Temple, Darasuram', tags: ['history', 'temple', 'india'], width: 1024, height: 683 };
+  const portrait = { url: 'k', title: 'Billie Jean King', tags: ['portrait', 'print'], width: 718, height: 1024 };
+  assert.ok(relevanceScore(press, ['printing', 'press']) > 0);
+  assert.equal(relevanceScore(temple, ['printing', 'press']), 0);
+  assert.equal(relevanceScore(portrait, ['printing', 'press']), 0);
+  const sorted = sortImagesByPreference([temple, portrait, smallPress, press], 'printing press history');
+  assert.deepEqual(sorted.map((i) => i.url), ['p', 's', 't', 'k'], 'on-topic first (large before small), off-topic last');
+});
+
+test('brightness gate: dark images (<90) are rejected and replaced, brightest dark used only as fallback', () => {
+  assert.equal(MIN_BRIGHTNESS, 90);
+  assert.equal(isBrightEnough(67), false); // Lino Deadline B&W press room, user's screenshot
+  assert.equal(isBrightEnough(78), false); // Confederate press
+  assert.equal(isBrightEnough(90), true);
+  assert.equal(isBrightEnough(153), true);
+  assert.equal(isBrightEnough(null), false);
+  // Medium lift for kept images, gamma lift only for dark fallback images.
+  assert.ok(brightnessEq(120).includes('brightness=0.08'), 'kept image gets the medium lift');
+  assert.ok(!brightnessEq(120).includes('gamma'), 'kept image must not get the gamma lift');
+  assert.ok(brightnessEq(67).includes('gamma=1.15'), 'dark fallback image gets the gamma lift');
+  assert.ok(brightnessEq(null).includes('brightness=0.08') && !brightnessEq(null).includes('gamma'), 'unmeasurable fails open with the medium lift');
+  const cands = [
+    { url: 'bright1', brightness: 153 },
+    { url: 'dark1', brightness: 78 },
+    { url: 'bright2', brightness: 131 },
+    { url: 'dark2', brightness: 67 },
+    { url: 'bright3', brightness: 90 },
+  ];
+  const picked = pickBrightImages(cands, 3);
+  assert.deepEqual(picked.kept.map((c) => c.url), ['bright1', 'bright2', 'bright3']);
+  assert.deepEqual(picked.rejected.map((c) => c.url), ['dark1', 'dark2']);
+  assert.equal(picked.usedFallback, 0);
+  // Pool exhausted of bright images: brightest dark fills, brightest first.
+  const picked2 = pickBrightImages(cands, 5);
+  assert.deepEqual(picked2.kept.map((c) => c.url), ['bright1', 'bright2', 'bright3', 'dark1', 'dark2']);
+  assert.equal(picked2.usedFallback, 2);
+  assert.deepEqual(picked2.rejected, []);
+  // Unmeasurable brightness fails open (kept, never breaks a render).
+  const picked3 = pickBrightImages([{ url: 'u', brightness: null }, { url: 'd', brightness: 50 }], 1);
+  assert.deepEqual(picked3.kept.map((c) => c.url), ['u']);
+});
+
+test('brightness measurement: FFmpeg mean luma separates a dark from a bright image', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mf-bright-'));
+  const dark = path.join(dir, 'dark.png');
+  const bright = path.join(dir, 'bright.png');
+  execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=c=0x333333:s=64x64:d=1', '-frames:v', '1', '-y', dark]);
+  execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=c=0xdddddd:s=64x64:d=1', '-frames:v', '1', '-y', bright]);
+  const darkMean = await measureMeanBrightness(dark);
+  const brightMean = await measureMeanBrightness(bright);
+  console.log(`  brightness: dark=${darkMean}, bright=${brightMean}`);
+  assert.ok(darkMean != null && darkMean < MIN_BRIGHTNESS, `dark image must measure < ${MIN_BRIGHTNESS}, got ${darkMean}`);
+  assert.ok(brightMean != null && brightMean >= MIN_BRIGHTNESS, `bright image must measure >= ${MIN_BRIGHTNESS}, got ${brightMean}`);
+  assert.equal(await measureMeanBrightness(path.join(dir, 'no-such-file.jpg')), null, 'missing file must measure null, not throw');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('face mode: single supplied photo = face mode; documentary jobs stay static', () => {
+  assert.equal(FACE_ZOOM_MAX, 1.3);
+  assert.equal(FACE_ZOOM_PER_SHOT, 1.08);
+  assert.equal(FACE_ZOOM_PULSE, 0.02);
+  assert.equal(isFaceMode(null), false);
+  assert.equal(isFaceMode({}), false);
+  assert.equal(isFaceMode({ images: null }), false); // Openverse documentary
+  assert.equal(isFaceMode({ images: ['https://example.com/face.jpg'] }), true); // one supplied photo
+  assert.equal(isFaceMode({ images: ['https://example.com/a.jpg', 'https://example.com/b.jpg'] }), false); // several supplied photos
+  assert.equal(isFaceMode({ images: null, faceMode: true }), true); // explicit flag
+  assert.equal(isFaceMode({ images: null, mode: 'face' }), true); // mode: 'face'
+  assert.equal(isFaceMode({ images: ['https://example.com/a.jpg', 'https://example.com/b.jpg'], faceMode: true }), true);
+  // Whole-video zoom 1.0 -> 1.3 over 10 s, time-based scale (eval=frame),
+  // plus a subtle pulse. No zoompan: its zoom state resets on every new
+  // input frame, which freezes a GIF on its first frame (verified 2026-12-02).
+  const full = faceZoomFilter(1, 1.3, 10);
+  assert.ok(!full.includes('zoompan'), 'face zoom must not use zoompan');
+  assert.ok(full.includes('eval=frame'), 'scale must re-evaluate per frame');
+  assert.ok(full.includes('fps=25'), 'face filter must normalise frame rate first');
+  assert.ok(full.includes('max(1,1+0.3000*min(t,10)/10+0.02*sin(2*t))'), `zoom expression: ${full}`);
+  assert.ok(full.includes('crop=1920:1080'), 'face filter must crop back to 1920x1080');
+  assert.ok(full.includes('format=yuv420p'), 'face filter must end in yuv420p');
+  // Per-shot zoom 1.0 -> 1.08 over 13.2 s.
+  const shot = faceZoomFilter(1, 1.08, 13.2);
+  assert.ok(shot.includes('max(1,1+0.0800*min(t,13.2)/13.2+0.02*sin(2*t))'), `per-shot zoom expression: ${shot}`);
+  // Zoom never goes backwards and never starts below 1.
+  assert.ok(faceZoomFilter(0.5, 0.8, 10).includes('max(1,1+0.0000*min(t,10)/10'), 'zoom start clamps to >= 1');
+  // GIF sources get a 1 px avgblur (kills the per-frame dither shimmer
+  // that blew a GIF face video up to 96 MB for 54 s); stills do not.
+  assert.ok(faceZoomFilter(1, 1.3, 10, undefined, { gif: true }).includes('fps=25,avgblur=1,'), 'GIF face filter must denoise before the upscale');
+  assert.ok(!faceZoomFilter(1, 1.3, 10).includes('avgblur'), 'still face filter must not blur');
+});
+
+test('face mode: GIF detection by magic bytes, and input flags branch on it', () => {
+  assert.equal(isGifBuffer(Buffer.from('GIF89aXXXXXX')), true);
+  assert.equal(isGifBuffer(Buffer.from('GIF87aXXXXXX')), true);
+  assert.equal(isGifBuffer(Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10])), false); // JPEG
+  assert.equal(isGifBuffer(Buffer.from('PNG\r\n\x1a\n')), false);
+  assert.equal(isGifBuffer(null), false);
+  assert.equal(isGifBuffer(Buffer.alloc(3)), false);
+  // GIF input must NOT use -framerate/-loop (the gif demuxer rejects
+  // -framerate outright); stills keep the old flags. segmentInputArgs
+  // checks the file's magic bytes, so use real files, not bare names.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mf-gifdetect-'));
+  const gifFile = path.join(dir, 'face.gif');
+  const jpgFile = path.join(dir, 'face.jpg');
+  fs.writeFileSync(gifFile, Buffer.from('GIF89aXXXXXX'));
+  fs.writeFileSync(jpgFile, Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]));
+  assert.equal(isGifFile(gifFile), true);
+  assert.equal(isGifFile(jpgFile), false);
+  assert.equal(isGifFile(path.join(dir, 'no-such-file.gif')), false);
+  assert.deepEqual(segmentInputArgs(gifFile), ['-ignore_loop', '0', '-i', gifFile]);
+  assert.deepEqual(segmentInputArgs(jpgFile), ['-framerate', '25', '-loop', '1', '-i', jpgFile]);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('face mode: slow zoom-in visibly moves the photo (FFmpeg, measured, not eyeballed)', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mf-face-'));
+  const img = path.join(dir, 'face.png');
+  // testsrc (sharp lines, circles, text): a smooth gradient is too
+  // featureless — a gentle zoom on it averages to <1 in a 1-byte mean
+  // even though the frames differ. A detailed image measures honestly.
+  execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=1920x1080:rate=1', '-frames:v', '1', '-y', img]);
+  const out = path.join(dir, 'face.mp4');
+  execFileSync('ffmpeg', ['-v', 'error', '-framerate', '25', '-loop', '1', '-i', img, '-vf', faceZoomFilter(1, 1.3, 4), '-t', '4', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-y', out]);
+  const f0 = path.join(dir, 'f0.png');
+  const f1 = path.join(dir, 'f1.png');
+  execFileSync('ffmpeg', ['-v', 'error', '-ss', '0.5', '-i', out, '-frames:v', '1', '-y', f0]);
+  execFileSync('ffmpeg', ['-v', 'error', '-ss', '3.5', '-i', out, '-frames:v', '1', '-y', f1]);
+  const diff = meanAbsFrameDiff(f0, f1);
+  console.log(`  face zoom: mean abs frame diff 0.5s vs 3.5s = ${diff}`);
+  assert.ok(diff != null && diff >= 1, `face zoom must visibly move the photo, mean abs diff ${diff} < 1`);
+  assert.notEqual(fs.readFileSync(f0).toString('hex'), fs.readFileSync(f1).toString('hex'), 'start and end frames must differ');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('face mode: an animated GIF keeps animating through the face filter (FFmpeg)', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mf-gif-'));
+  // Build a 10-frame GIF: flat grey background, black square moving
+  // left -> right. (drawbox with a `t` expression is evaluated once, so
+  // each frame is rendered separately with a literal x.)
+  for (let i = 0; i < 10; i++) {
+    const x = 50 + i * 50;
+    execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=c=0x808080:s=800x800:d=1', '-vf', `drawbox=x=${x}:y=300:w=200:h=200:color=black:t=fill`, '-frames:v', '1', '-y', path.join(dir, `f${String(i).padStart(3, '0')}.png`)]);
+  }
+  const gif = path.join(dir, 'anim.gif');
+  execFileSync('ffmpeg', ['-v', 'error', '-framerate', '10', '-i', path.join(dir, 'f%03d.png'), '-y', gif]);
+  assert.equal(isGifFile(gif), true, 'test GIF must be detected as a GIF');
+  // The GIF input path: -ignore_loop 0 + the face filter (fps=25 first,
+  // then the time-based zoom). 3 s output.
+  const out = path.join(dir, 'face.gif.mp4');
+  execFileSync('ffmpeg', ['-v', 'error', ...segmentInputArgs(gif), '-vf', faceZoomFilter(1, 1.3, 3), '-t', '3', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-y', out]);
+  const f0 = path.join(dir, 'g0.png');
+  const f1 = path.join(dir, 'g1.png');
+  execFileSync('ffmpeg', ['-v', 'error', '-ss', '0.5', '-i', out, '-frames:v', '1', '-y', f0]);
+  execFileSync('ffmpeg', ['-v', 'error', '-ss', '2.5', '-i', out, '-frames:v', '1', '-y', f1]);
+  const diff = meanAbsFrameDiff(f0, f1);
+  console.log(`  gif face: mean abs frame diff 0.5s vs 2.5s = ${diff}`);
+  assert.ok(diff != null && diff >= 1, `GIF animation must survive the face filter, mean abs diff ${diff} < 1`);
+  assert.notEqual(fs.readFileSync(f0).toString('hex'), fs.readFileSync(f1).toString('hex'), 'GIF frames at 0.5s and 2.5s must differ');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('shots: 150-word script splits into ~3 shots of ~20 s each', () => {
+  const script = Array.from({ length: 21 }, (_, i) => `Sentence number ${i + 1} adds five words here.`).join(' ');
+  const words = script.split(/\s+/).length;
+  assert.ok(words >= 140 && words <= 160, `expected ~150 words, got ${words}`);
+  const shots = splitShots(script);
+  assert.ok(shots.length >= 2 && shots.length <= 4, `expected 2-4 shots, got ${shots.length}`);
+  for (const s of shots) {
+    const d = shotDurationSeconds(s);
+    assert.ok(d >= 3 && d <= 30, `shot duration ${d}s out of range`);
+  }
+  const srt = buildSrt(shots);
+  assert.match(srt, /00:00:00,000 --> /);
+  assert.ok(srt.includes(shots[0].slice(0, 20)));
+});

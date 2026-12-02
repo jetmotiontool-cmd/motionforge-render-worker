@@ -1,0 +1,8 @@
+node_modules/
+bin/
+voices/*.onnx
+voices/*.onnx.json
+samples/
+test-output/
+*.log
+.DS_Store

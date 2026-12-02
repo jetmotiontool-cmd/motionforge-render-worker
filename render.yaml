@@ -1,0 +1,26 @@
+services:
+  # Render free tier web service. $0/month. 512 MB RAM, <1 CPU.
+  # Sleeps after 15 min with no traffic; first request after sleep takes
+  # ~1 min to wake. 750 free instance hours per workspace per month.
+  # No persistent disk — job files live in /tmp and are lost on spin-down.
+  # A background worker is NOT a free instance type on Render, so this
+  # MUST be a web service (type: web), with rendering done in-process.
+  - type: web
+    name: motionforge-render
+    runtime: node
+    plan: free
+    buildCommand: |
+      chmod +x scripts/download-voices.sh
+      ./scripts/download-voices.sh
+    startCommand: node server.js
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PIPER_BIN
+        value: ./bin/piper
+      - key: VOICE_DIR
+        value: ./voices
+      # Set in the Render dashboard after first deploy (do NOT commit a value):
+      # - key: RENDER_API_KEY
+      #   sync: false

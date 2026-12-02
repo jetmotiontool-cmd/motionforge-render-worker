@@ -1,0 +1,16 @@
+{
+  "dependencies": {},
+  "description": "Free cloud render worker for the MotionForge / JetMotion clone. Piper TTS (Clean 100, CC BY 4.0) + Openverse images + FFmpeg, on Render free tier. No paid API, no monthly cost.",
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT",
+  "name": "motionforge-render-worker",
+  "scripts": {
+    "check": "node --check server.js && node --check lib/voices.js && node --check lib/openverse.js && node --check lib/jobs.js && node --check lib/render.js",
+    "start": "node server.js",
+    "test": "node --test test/worker.test.mjs"
+  },
+  "type": "module",
+  "version": "1.0.0"
+}
