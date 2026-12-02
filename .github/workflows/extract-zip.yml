@@ -1,0 +1,36 @@
+name: Extract worker archive
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract archive into repo root
+        run: |
+          set -e
+          unzip -o motionforge-render-worker.zip
+          rm -f motionforge-render-worker.zip
+          if [ ! -f server.js ]; then
+            for d in */; do
+              if [ -f "$d/server.js" ]; then
+                cp -a "$d". ./
+                rm -rf "$d"
+                break
+              fi
+            done
+          fi
+          rm -rf bin voices test-output samples
+          rm -rf .github/workflows/extract-zip.yml
+          rmdir .github/workflows .github 2>/dev/null || true
+          ls -R
+      - name: Commit extracted files
+        run: |
+          git config user.name "jetmotiontool-cmd"
+          git config user.email "jetmotiontool@gmail.com"
+          git add -A
+          git status
+          git commit -m "Add MotionForge cloud worker"
+          git push
