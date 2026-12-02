@@ -42,8 +42,28 @@ let rendering = null; // id currently rendering, or null
 
 function send(res, status, obj) {
   const body = JSON.stringify(obj);
-  res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) });
+  res.writeHead(status, {
+    'Content-Type': 'application/json',
+    'Content-Length': Buffer.byteLength(body),
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Headers': 'Content-Type, X-Api-Key',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  });
   res.end(body);
+}
+
+// CORS preflight: the tool page runs on another origin (Pantheon),
+// so browsers send OPTIONS first and need these headers to proceed.
+function corsPreflight(req, res) {
+  if (req.method !== 'OPTIONS') return false;
+  res.writeHead(204, {
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Headers': 'Content-Type, X-Api-Key',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Max-Age': '86400',
+  });
+  res.end();
+  return true;
 }
 
 function readBody(req, maxBytes = 512 * 1024) {
@@ -109,6 +129,7 @@ async function pumpQueue() {
 
 const server = http.createServer(async (req, res) => {
   try {
+    if (corsPreflight(req, res)) return;
     const url = new URL(req.url, 'http://localhost');
     const parts = url.pathname.split('/').filter(Boolean);
 
@@ -182,6 +203,9 @@ const server = http.createServer(async (req, res) => {
         'Content-Type': type,
         'Content-Length': fs.statSync(filePath).size,
         'Content-Disposition': `attachment; filename="${job.id}-${file}"`,
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Headers': 'Content-Type, X-Api-Key',
+        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
       });
       return fs.createReadStream(filePath).pipe(res);
     }
