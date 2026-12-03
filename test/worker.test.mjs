@@ -40,9 +40,12 @@ test('voices: 6 default Clean 100 roles + 6 optional LibriTTS-R roles, default u
   for (const v of defaults) {
     assert.equal(v.pool, 'clean100');
     assert.equal(v.model, 'en_US-clean100-medium');
-    assert.equal(v.verifiedByListening, false);
+    // 2026-12-03 speaker test: six DISTINCT verified Clean 100 speakers,
+    // one per role (see lib/voices.js header + samples/speaker-test/RESULTS.md).
+    assert.equal(v.verifiedByListening, true);
     assert.ok(getVoice(v.id), `getVoice(${v.id}) must resolve`);
   }
+  assert.equal(new Set(defaults.map((v) => v.speaker)).size, 6, 'default speakers must be distinct');
   for (const v of optional) {
     assert.equal(v.pool, 'libritts-r');
     assert.equal(v.poolLabel, 'LibriTTS-R (optional, user accepts copyright responsibility)');
@@ -52,7 +55,10 @@ test('voices: 6 default Clean 100 roles + 6 optional LibriTTS-R roles, default u
     assert.ok(getVoice(v.id), `getVoice(${v.id}) must resolve`);
   }
   assert.equal(new Set(optional.map((v) => v.speaker)).size, 6, 'optional speakers must be distinct');
-  assert.equal(getVoice('documentary-male').speaker, 118);
+  // 2026-12-03 speaker test: documentary-male is now speaker 0 (clear male,
+  // F0 127 Hz). Speaker 118 measured female-range (F0 ~220 Hz) and is no
+  // longer the male default.
+  assert.equal(getVoice('documentary-male').speaker, 0);
   assert.equal(getVoice('documentary-male').model, 'en_US-clean100-medium');
   assert.equal(getVoice('libritts-documentary-male').speaker, 0);
   assert.equal(getVoice('libritts-documentary-male').model, 'en_US-libritts_r-medium');
