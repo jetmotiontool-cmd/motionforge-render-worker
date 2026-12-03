@@ -5,14 +5,27 @@
 //   GET  /voices            -> voice list: 6 default Clean 100 roles +
 //                              6 optional LibriTTS-R roles (opt-in only;
 //                              copyright responsibility for the optional
-//                              pool is the user's — see lib/voices.js)
-//   POST /render            -> { topic, script, voiceId?, durationMinutes?, images?, faceMode? }
+//                              pool is the user's — see lib/voices.js),
+//                              plus `namedVoices`: the 66 named tool
+//                              voices, each with its own measured speaker.
+//   POST /render            -> { topic, script, voiceId?, speaker?,
+//                              durationMinutes?, images?, faceMode? }
+//                              `speaker` is an optional per-name Clean 100
+//                              id (0-244): when present and valid it
+//                              replaces the role's speaker (same model +
+//                              lengthScale); out-of-range / non-integer
+//                              is rejected with 400 invalid_speaker.
 //                              -> 202 { id, status: "queued", queuePosition, expiresAt }
 //                              images = supplied photo URL(s) for Face / Character
 //                              mode (replaces the Openverse search); faceMode
 //                              (or mode: 'face') requests the slow zoom-in
 //                              on a single face photo — gentle movement
 //                              only, NOT lip-sync or talking-head animation.
+//   GET  /sample?speaker=N | ?name=Elena | ?voiceId=warm-female
+//                           -> one short sentence as a WAV (Piper, Clean
+//                              100), for real-voice previews in the tool.
+//                              Optional ?text= (max 200 chars). Protected
+//                              by the API key like /render (it costs compute).
 //   GET  /status/:id        -> job record (progress, attributions, expiry)
 //   GET  /download/:id      -> the finished MP4 (404 until done; 410 after expiry)
 //   GET  /download/:id/captions  -> captions.srt
@@ -30,9 +43,9 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
-import { listVoices, listVoicePools, getVoice } from './lib/voices.js';
+import { listVoices, listVoicePools, getVoice, listNamedVoices, getNamedVoice, isValidSpeaker } from './lib/voices.js';
 import { createJob, getJob, updateJob, listJobs, sweepExpired, startSweeper, failOrphanedJobs, jobPath, EXPIRY_MS } from './lib/jobs.js';
-import { renderJob, MAX_WORDS } from './lib/render.js';
+import { renderJob, MAX_WORDS, synthesizeSample, SAMPLE_TEXT } from './lib/render.js';
 
 const PORT = Number(process.env.PORT || 3000);
 const API_KEY = process.env.RENDER_API_KEY || '';
@@ -92,6 +105,7 @@ function publicJob(job) {
     id: job.id,
     topic: job.topic,
     voiceId: job.voiceId,
+    speaker: job.speaker ?? null, // per-name Clean 100 override (null = role's own speaker); set to the effective speaker once narration starts
     status: job.status,
     queuePosition: job.queuePosition,
     progress: job.progress,
@@ -139,10 +153,53 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && url.pathname === '/voices') {
       return send(res, 200, {
         voices: listVoices(),
+        namedVoices: listNamedVoices(),
         defaultPool: 'clean100',
         pools: listVoicePools(),
         license: 'CC BY 4.0 (Clean 100 dataset)',
       });
+    }
+
+    // Real-voice preview: one short sentence as a WAV. Resolve the
+    // speaker from ?speaker=N first, then ?name=<tool name>, then
+    // ?voiceId=<role id>; default is the documentary-male speaker.
+    // Protected by the API key like /render — synthesis costs compute.
+    if (req.method === 'GET' && url.pathname === '/sample') {
+      if (!requireKey(req, res)) return;
+      let speaker = null;
+      let name = null;
+      if (url.searchParams.has('speaker')) {
+        const n = Number(url.searchParams.get('speaker'));
+        if (!isValidSpeaker(n)) return send(res, 400, { error: 'invalid_speaker', note: 'speaker must be an integer Clean 100 id, 0-244' });
+        speaker = n;
+      } else if (url.searchParams.has('name')) {
+        const named = getNamedVoice(url.searchParams.get('name'));
+        if (!named) return send(res, 404, { error: 'unknown_voice_name', name: url.searchParams.get('name') });
+        speaker = named.speaker;
+        name = named.name;
+      } else if (url.searchParams.has('voiceId')) {
+        const voice = getVoice(url.searchParams.get('voiceId'));
+        if (!voice) return send(res, 400, { error: 'unknown_voice', voices: listVoices().map((v) => v.id) });
+        speaker = voice.speaker;
+        name = voice.id;
+      } else {
+        speaker = getVoice(null).speaker;
+        name = 'documentary-male';
+      }
+      const text = (url.searchParams.get('text') || SAMPLE_TEXT).slice(0, 200);
+      let wav;
+      try { wav = await synthesizeSample(speaker, text); }
+      catch (err) { return send(res, 500, { error: 'sample_failed', detail: String(err.message || err).slice(0, 300) }); }
+      res.writeHead(200, {
+        'Content-Type': 'audio/wav',
+        'Content-Length': wav.length,
+        'X-Speaker': String(speaker),
+        'X-Voice': name,
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Headers': 'Content-Type, X-Api-Key',
+        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      });
+      return res.end(wav);
     }
 
     if (req.method === 'POST' && url.pathname === '/render') {
@@ -153,6 +210,14 @@ const server = http.createServer(async (req, res) => {
       const topic = String(body.topic || '').trim().slice(0, 200);
       const script = String(body.script || '').trim();
       const voiceId = String(body.voiceId || 'documentary-male');
+      // Per-name speaker override: the tool sends the selected named
+      // voice's Clean 100 speaker id. Must be an integer 0-244 when
+      // present; anything else is a clear 400, never a silent fallback.
+      let speaker = null;
+      if (body.speaker !== undefined && body.speaker !== null && body.speaker !== '') {
+        speaker = Number(body.speaker);
+        if (!isValidSpeaker(speaker)) return send(res, 400, { error: 'invalid_speaker', note: 'speaker must be an integer Clean 100 id, 0-244' });
+      }
       const durationMinutes = Number(body.durationMinutes) || null;
       // Face / Character mode: the tool passes the user's own photo URL(s);
       // the worker uses them instead of an Openverse search (see renderJob).
@@ -169,12 +234,12 @@ const server = http.createServer(async (req, res) => {
       const words = script.split(/\s+/).filter(Boolean).length;
       if (words > MAX_WORDS) return send(res, 400, { error: 'script_too_long', words, maxWords: MAX_WORDS });
       if (words < 20) return send(res, 400, { error: 'script_too_short', words });
-      const job = createJob({ topic, script, voiceId, durationMinutes, images, faceMode });
+      const job = createJob({ topic, script, voiceId, speaker, durationMinutes, images, faceMode });
       job.queuePosition = queue.length;
       queue.push(job.id);
       updateJob(job.id, { queuePosition: job.queuePosition });
       pumpQueue();
-      return send(res, 202, { id: job.id, status: 'queued', queuePosition: job.queuePosition, expiresAt: job.expiresAt });
+      return send(res, 202, { id: job.id, status: 'queued', queuePosition: job.queuePosition, expiresAt: job.expiresAt, speaker: job.speaker });
     }
 
     if (req.method === 'GET' && parts[0] === 'status' && parts[1]) {
@@ -210,7 +275,7 @@ const server = http.createServer(async (req, res) => {
       return fs.createReadStream(filePath).pipe(res);
     }
 
-    return send(res, 404, { error: 'not_found', endpoints: ['GET /health', 'GET /voices', 'POST /render', 'GET /status/:id', 'GET /download/:id'] });
+    return send(res, 404, { error: 'not_found', endpoints: ['GET /health', 'GET /voices', 'GET /sample', 'POST /render', 'GET /status/:id', 'GET /download/:id'] });
   } catch (err) {
     return send(res, 500, { error: 'server_error', detail: String(err.message || err).slice(0, 300) });
   }
