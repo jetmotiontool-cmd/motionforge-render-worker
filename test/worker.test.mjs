@@ -7,10 +7,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { searchImages, sortImagesByPreference, MIN_PREFERRED_WIDTH, topicKeywords, relevanceScore, downloadImageWithRetry } from '../lib/openverse.js';
-import { listVoices, getVoice } from '../lib/voices.js';
-import { splitShots, shotDurationSeconds, buildSrt, splitPhrases, wrapPhrase, buildCaptionEntries, buildKaraokeWindows, karaokeAss, assColour, KARAOKE_WINDOW_WORDS, MIN_BRIGHTNESS, isBrightEnough, brightnessEq, pickBrightImages, measureMeanBrightness, isFaceMode, faceZoomFilter, FACE_ZOOM_MAX, FACE_ZOOM_PER_SHOT, FACE_ZOOM_PULSE, isGifBuffer, isGifFile, segmentInputArgs } from '../lib/render.js';
+import { listVoices, getVoice, NAMED_VOICES, getNamedVoice, listNamedVoices, isValidSpeaker, resolveRenderVoice } from '../lib/voices.js';
+import { splitShots, shotDurationSeconds, buildSrt, splitPhrases, wrapPhrase, buildCaptionEntries, buildKaraokeWindows, karaokeAss, assColour, KARAOKE_WINDOW_WORDS, MIN_BRIGHTNESS, isBrightEnough, brightnessEq, pickBrightImages, measureMeanBrightness, isFaceMode, faceZoomFilter, FACE_ZOOM_MAX, FACE_ZOOM_PER_SHOT, FACE_ZOOM_PULSE, isGifBuffer, isGifFile, segmentInputArgs, synthesizeSample, SAMPLE_TEXT } from '../lib/render.js';
 
 /** Mean absolute pixel difference between two same-size images (0 = identical). */
 function meanAbsFrameDiff(a, b) {
@@ -71,7 +71,7 @@ test('openverse preference: >=1200px wide first, then wider, landscape before po
   assert.equal(MIN_PREFERRED_WIDTH, 1200);
   const sorted = sortImagesByPreference([
     { url: 'a', width: 314, height: 500 },   // small portrait (the old bug case)
-    { url: 'b', width: 226, height: 240 },   // small near-square
+    { url: 'b', width: 226, height: 240 },  // small near-square
     { url: 'c', width: 1024, height: 768 },  // large landscape, still below 1200
     { url: 'd', width: 900, height: 1200 },  // large portrait, still below 1200
     { url: 'e', width: 0, height: 0 },       // unknown dimensions
@@ -379,4 +379,174 @@ test('shots: 150-word script splits into ~3 shots of ~20 s each', () => {
   const srt = buildSrt(shots);
   assert.match(srt, /00:00:00,000 --> /);
   assert.ok(srt.includes(shots[0].slice(0, 20)));
+});
+
+test('named voices: 66 names, one distinct measured speaker each (0-244), all verified', () => {
+  assert.equal(NAMED_VOICES.length, 66);
+  const speakers = NAMED_VOICES.map((v) => v.speaker);
+  assert.equal(new Set(speakers).size, 66, 'named speakers must be distinct');
+  assert.equal(new Set(NAMED_VOICES.map((v) => v.name)).size, 66, 'named voices must be unique');
+  for (const v of NAMED_VOICES) {
+    assert.ok(isValidSpeaker(v.speaker), `${v.name} speaker ${v.speaker} out of 0-244 range`);
+    assert.equal(v.verifiedByListening, true, `${v.name} must be verified`);
+    assert.ok(['Male', 'Female'].includes(v.gender), `${v.name} gender must be Male/Female, got ${v.gender}`);
+    assert.equal(getNamedVoice(v.name).speaker, v.speaker, `getNamedVoice(${v.name}) must resolve`);
+  }
+  // Spot checks from the 2026-12-03 measurement (mapping-68.json):
+  // the 6 deployed role speakers sit on their matching names.
+  assert.equal(getNamedVoice('Marcus').speaker, 0);
+  assert.equal(getNamedVoice('Elena').speaker, 40);
+  assert.equal(getNamedVoice('Derek').speaker, 240);
+  assert.equal(getNamedVoice('Amara').speaker, 100);
+  assert.equal(getNamedVoice('Grandpa Joe').speaker, 80);
+  assert.equal(getNamedVoice('Old Captain').speaker, 235);
+  // "More" group genders are name-implied, not the inverted tool labels.
+  assert.equal(getNamedVoice('Clara').gender, 'Female');
+  assert.equal(getNamedVoice('Bruno').gender, 'Male');
+  assert.equal(getNamedVoice('Freya').gender, 'Female');
+  assert.equal(getNamedVoice('Dante').gender, 'Male');
+  assert.equal(getNamedVoice('Ines').gender, 'Female');
+  assert.equal(getNamedVoice('Ravi').gender, 'Male');
+  assert.equal(getNamedVoice('Olga').gender, 'Female');
+  assert.equal(getNamedVoice('Mateo').gender, 'Male');
+  assert.equal(getNamedVoice('Nobody Here'), null);
+  assert.equal(getNamedVoice(null), null);
+  assert.equal(listNamedVoices().length, 66);
+  assert.equal(listNamedVoices()[0].model, 'en_US-clean100-medium');
+});
+
+test('speaker override: resolveRenderVoice uses the override, rejects invalid', () => {
+  // Override wins; role keeps its model + lengthScale.
+  assert.deepEqual(resolveRenderVoice('warm-female', 40), { voiceId: 'warm-female', model: 'en_US-clean100-medium', speaker: 40, lengthScale: 1 });
+  assert.deepEqual(resolveRenderVoice('documentary-male', 118), { voiceId: 'documentary-male', model: 'en_US-clean100-medium', speaker: 118, lengthScale: 1 });
+  // No override: the role's own speaker.
+  assert.equal(resolveRenderVoice('warm-female', null).speaker, 40);
+  assert.equal(resolveRenderVoice('warm-female', undefined).speaker, 40);
+  assert.equal(resolveRenderVoice('documentary-male').speaker, 0);
+  // Invalid overrides resolve to null (server answers 400).
+  assert.equal(resolveRenderVoice('documentary-male', 245), null);
+  assert.equal(resolveRenderVoice('documentary-male', 300), null);
+  assert.equal(resolveRenderVoice('documentary-male', -1), null);
+  assert.equal(resolveRenderVoice('documentary-male', 40.5), null);
+  assert.equal(resolveRenderVoice('documentary-male', '40'), null);
+  assert.equal(resolveRenderVoice('documentary-male', NaN), null);
+  assert.equal(isValidSpeaker(0), true);
+  assert.equal(isValidSpeaker(244), true);
+  assert.equal(isValidSpeaker(245), false);
+  // Unknown role falls back to the documentary default, like getVoice(null).
+  assert.equal(resolveRenderVoice('no-such-voice', null).voiceId, 'documentary-male');
+});
+
+test('sample synthesis: synthesizeSample returns a real WAV for a female and a male speaker', async () => {
+  assert.ok(SAMPLE_TEXT.length > 0, 'sample sentence must exist');
+  const female = await synthesizeSample(40); // Elena, warm-female
+  const male = await synthesizeSample(0); // Marcus, documentary-male
+  for (const [label, wav] of [['female', female], ['male', male]]) {
+    assert.ok(Buffer.isBuffer(wav), `${label} sample must be a Buffer`);
+    assert.equal(wav.subarray(0, 4).toString('ascii'), 'RIFF', `${label} sample must start with RIFF`);
+    assert.equal(wav.subarray(8, 12).toString('ascii'), 'WAVE', `${label} sample must be a WAVE`);
+    assert.ok(wav.length > 5000, `${label} sample must hold real audio, got ${wav.length} bytes`);
+  }
+  assert.notEqual(female.toString('hex'), male.toString('hex'), 'female and male samples must differ');
+  await assert.rejects(() => synthesizeSample(300), /invalid speaker/);
+  await assert.rejects(() => synthesizeSample(-1), /invalid speaker/);
+});
+
+// Server integration: spawn the real worker on a test port (own JOB_DIR,
+// open endpoints, local Piper) and exercise /sample, /voices and the
+// /render speaker validation. The valid render POSTs are killed right
+// after the status check — they only prove the job is created with the
+// requested speaker; the full render is verified separately, locally.
+test('server: /sample returns real WAVs, /voices lists 66 named voices, /render validates speaker', async () => {
+  const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+  const jobDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mf-test-jobs-'));
+  const port = 3499;
+  const child = spawn(process.execPath, ['server.js'], {
+    cwd: root,
+    env: {
+      ...process.env,
+      PORT: String(port),
+      PIPER_BIN: path.join(root, 'bin', 'piper'),
+      RENDER_API_KEY: '',
+      JOB_DIR: jobDir,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let childOut = '';
+  child.stdout.on('data', (d) => { childOut += d; });
+  child.stderr.on('data', (d) => { childOut += d; });
+  const stop = async () => {
+    try { child.kill('SIGKILL'); } catch { /* already gone */ }
+    await new Promise((r) => { child.once('close', r); setTimeout(r, 5000); });
+  };
+  try {
+    const base = `http://127.0.0.1:${port}`;
+    // Wait for the server to answer /health (up to 15 s).
+    let up = false;
+    for (let i = 0; i < 30; i++) {
+      try {
+        const r = await fetch(`${base}/health`);
+        if (r.ok) { up = true; break; }
+      } catch { /* not up yet */ }
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    assert.ok(up, `test server did not come up on :${port}: ${childOut.slice(-500)}`);
+
+    const voices = await (await fetch(`${base}/voices`)).json();
+    assert.equal(voices.voices.length, 12, 'roles list must stay 12');
+    assert.equal(voices.namedVoices.length, 66, '/voices must list 66 named voices');
+    assert.equal(voices.namedVoices.find((v) => v.name === 'Elena').speaker, 40);
+
+    const checkWav = async (url, expectSpeaker) => {
+      const r = await fetch(url);
+      assert.equal(r.status, 200, `${url} must return 200, got ${r.status}`);
+      assert.match(r.headers.get('content-type') || '', /audio\/wav/);
+      assert.equal(r.headers.get('x-speaker'), String(expectSpeaker));
+      const buf = Buffer.from(await r.arrayBuffer());
+      assert.equal(buf.subarray(0, 4).toString('ascii'), 'RIFF');
+      assert.ok(buf.length > 5000, `sample must hold real audio, got ${buf.length} bytes`);
+      return buf;
+    };
+    const femaleWav = await checkWav(`${base}/sample?speaker=40`, 40);
+    await checkWav(`${base}/sample?name=Elena`, 40);
+    await checkWav(`${base}/sample?voiceId=warm-female`, 40);
+    const maleWav = await checkWav(`${base}/sample?speaker=0`, 0);
+    assert.notEqual(femaleWav.toString('hex'), maleWav.toString('hex'), 'female and male samples must differ');
+    await checkWav(`${base}/sample`, 0); // default = documentary-male
+
+    for (const bad of ['300', '-1', '40.5', 'abc']) {
+      const r = await fetch(`${base}/sample?speaker=${bad}`);
+      assert.equal(r.status, 400, `/sample?speaker=${bad} must be 400, got ${r.status}`);
+      assert.equal((await r.json()).error, 'invalid_speaker');
+    }
+    const noName = await fetch(`${base}/sample?name=Nobody%20Here`);
+    assert.equal(noName.status, 404);
+    assert.equal((await noName.json()).error, 'unknown_voice_name');
+
+    const script = 'The history of the printing press changed the world forever. In fourteen fifty, Johannes Gutenberg printed the first books with movable type, and ideas travelled fast across Europe.';
+    assert.ok(script.split(/\s+/).length >= 20, 'render test script must be >= 20 words');
+    const postRender = async (body) => {
+      const r = await fetch(`${base}/render`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      return { status: r.status, json: await r.json() };
+    };
+    const badRender = await postRender({ topic: 'Printing press', script, voiceId: 'documentary-male', speaker: 300 });
+    assert.equal(badRender.status, 400, 'speaker 300 must be rejected');
+    assert.equal(badRender.json.error, 'invalid_speaker');
+    const badRender2 = await postRender({ topic: 'Printing press', script, voiceId: 'documentary-male', speaker: 'abc' });
+    assert.equal(badRender2.status, 400, 'non-numeric speaker must be rejected');
+
+    const good = await postRender({ topic: 'Printing press', script, voiceId: 'documentary-male', speaker: 40 });
+    assert.equal(good.status, 202, `valid render must be 202, got ${good.status}: ${JSON.stringify(good.json)}`);
+    assert.equal(good.json.speaker, 40, '202 response must echo the requested speaker');
+    const st = await (await fetch(`${base}/status/${good.json.id}`)).json();
+    assert.equal(st.speaker, 40, 'job record must carry the requested speaker');
+    assert.equal(st.voiceId, 'documentary-male');
+
+    const noSpk = await postRender({ topic: 'Printing press', script, voiceId: 'documentary-male' });
+    assert.equal(noSpk.status, 202);
+    assert.equal(noSpk.json.speaker, null, 'no override must echo speaker null');
+  } finally {
+    await stop();
+    fs.rmSync(jobDir, { recursive: true, force: true });
+  }
 });
