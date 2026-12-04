@@ -8,9 +8,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
-import { searchImages, sortImagesByPreference, MIN_PREFERRED_WIDTH, topicKeywords, relevanceScore, downloadImageWithRetry } from '../lib/openverse.js';
+import { searchImages, sortImagesByPreference, MIN_PREFERRED_WIDTH, topicKeywords, relevanceScore, isDiagramTitle, keywordHitCount, downloadImageWithRetry } from '../lib/openverse.js';
 import { listVoices, getVoice, NAMED_VOICES, getNamedVoice, listNamedVoices, isValidSpeaker, resolveRenderVoice } from '../lib/voices.js';
-import { splitShots, shotDurationSeconds, buildSrt, splitPhrases, wrapPhrase, buildCaptionEntries, buildKaraokeWindows, karaokeAss, assColour, KARAOKE_WINDOW_WORDS, MIN_BRIGHTNESS, isBrightEnough, brightnessEq, pickBrightImages, measureMeanBrightness, isFaceMode, faceZoomFilter, FACE_ZOOM_MAX, FACE_ZOOM_PER_SHOT, FACE_ZOOM_PULSE, isGifBuffer, isGifFile, segmentInputArgs, synthesizeSample, SAMPLE_TEXT } from '../lib/render.js';
+import { WORDS_PER_MINUTE, MAX_WORDS, splitShots, shotDurationSeconds, buildSrt, splitPhrases, wrapPhrase, buildCaptionEntries, buildKaraokeWindows, karaokeAss, assColour, KARAOKE_WINDOW_WORDS, MIN_BRIGHTNESS, isBrightEnough, brightnessEq, pickBrightImages, measureMeanBrightness, isFaceMode, faceZoomFilter, FACE_ZOOM_MAX, FACE_ZOOM_PER_SHOT, FACE_ZOOM_PULSE, isGifBuffer, isGifFile, segmentInputArgs, synthesizeSample, SAMPLE_TEXT } from '../lib/render.js';
 
 /** Mean absolute pixel difference between two same-size images (0 = identical). */
 function meanAbsFrameDiff(a, b) {
@@ -176,7 +176,7 @@ test('captions: phrases are short (<=11 words) and wrap to <=2 lines of <=42 cha
   const srt = buildSrt([shot]);
   assert.ok(!srt.includes(shot), 'SRT must not contain the whole shot text at once');
   assert.ok(srt.includes('The printing press changed the world.'));
-  // Scaling rescales timings (Piper speaks faster than 150 wpm).
+  // Scaling rescales timings to the real narration length (~185 wpm).
   const scaled = buildCaptionEntries([shot], 0.85);
   assert.ok(Math.abs(scaled[scaled.length - 1].end - entries[entries.length - 1].end * 0.85) < 0.01, 'scale must rescale end times');
 });
@@ -213,7 +213,7 @@ test('karaoke captions: 4-word windows, one gold word per line, no black bar (Je
   // First line highlights "The", second "printing" — word-by-word advance.
   assert.ok(dialogues[0].includes('{\\1c&H0000D7FF&}The{\\1c&H00E8E8E8&} printing press changed'));
   assert.ok(dialogues[1].includes('The {\\1c&H0000D7FF&}printing{\\1c&H00E8E8E8&} press changed'));
-  // Timings scale with the narration (Piper speaks faster than 150 wpm).
+  // Timings scale with the narration length.
   const scaled = buildKaraokeWindows([shot], 0.85);
   assert.ok(Math.abs(scaled[scaled.length - 1].end - windows[windows.length - 1].end * 0.85) < 0.01, 'scale must rescale end times');
   // Red accent (Liz Cheney video) swaps the highlight colour only.
@@ -231,6 +231,33 @@ test('openverse relevance: press photos beat temple/portrait results for "printi
   assert.equal(relevanceScore(portrait, ['printing', 'press']), 0);
   const sorted = sortImagesByPreference([temple, portrait, smallPress, press], 'printing press history');
   assert.deepEqual(sorted.map((i) => i.url), ['p', 's', 't', 'k'], 'on-topic first (large before small), off-topic last');
+});
+
+test('openverse relevance: diagrams/maps sort last; 2-keyword images beat 1-keyword images', () => {
+  // 2026-12-04 whale video: one perfect whale photo, one whale-falls
+  // world MAP, one whale-shark aquarium STATUE. Maps/diagrams are
+  // on-topic but are not real photos — they must sort last.
+  const map = { url: 'map', title: 'Distribution of known whale falls', tags: ['whale', 'map'], width: 2000, height: 1200 };
+  const photo = { url: 'photo', title: 'Whale Ocean', tags: ['whale', 'ocean'], width: 2400, height: 1350 };
+  const oneKw = { url: 'one', title: 'Whale jumping out of the water', tags: ['whale'], width: 2000, height: 1200 };
+  const twoKw = { url: 'two', title: 'Whale in the ocean', tags: ['whale', 'ocean'], width: 2000, height: 1200 };
+  assert.equal(isDiagramTitle('Distribution of known whale falls'), true);
+  assert.equal(isDiagramTitle('Whale Ocean'), false);
+  assert.equal(isDiagramTitle('Photograph of a whale'), false, '"graph" must not match "photograph"');
+  assert.equal(isDiagramTitle('World map of whale migration'), true);
+  assert.equal(isDiagramTitle(null), false);
+  assert.equal(keywordHitCount(photo, ['whale', 'ocean', 'smiling']), 2);
+  assert.equal(keywordHitCount(oneKw, ['whale', 'ocean', 'smiling']), 1);
+  assert.equal(keywordHitCount(map, ['whale', 'ocean', 'smiling']), 1);
+  const sorted = sortImagesByPreference([map, oneKw, twoKw, photo], 'Whale in ocean smiling');
+  assert.deepEqual(
+    sorted.map((i) => i.url),
+    ['photo', 'two', 'one', 'map'],
+    'real whale photo first, 2-keyword before 1-keyword, map last',
+  );
+  // Diagrams are demoted, never excluded: a diagrams-only pool still
+  // renders instead of failing.
+  assert.deepEqual(sortImagesByPreference([map], 'Whale in ocean smiling').map((i) => i.url), ['map']);
 });
 
 test('brightness gate: dark images (<90) are rejected and replaced, brightest dark used only as fallback', () => {
@@ -384,7 +411,7 @@ test('face mode: an animated GIF keeps animating through the face filter (FFmpeg
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('shots: 150-word script splits into ~3 shots of ~20 s each', () => {
+test('shots: 150-word script splits into ~3 shots of ~16 s each', () => {
   const script = Array.from({ length: 21 }, (_, i) => `Sentence number ${i + 1} adds five words here.`).join(' ');
   const words = script.split(/\s+/).length;
   assert.ok(words >= 140 && words <= 160, `expected ~150 words, got ${words}`);
@@ -397,6 +424,20 @@ test('shots: 150-word script splits into ~3 shots of ~20 s each', () => {
   const srt = buildSrt(shots);
   assert.match(srt, /00:00:00,000 --> /);
   assert.ok(srt.includes(shots[0].slice(0, 20)));
+});
+
+test('duration sizing: 185 wpm assumption — a 50-word shot is ~16 s, cap is 5000 words', () => {
+  // Piper measured 172-188 wpm across renders (2026-12-01/04); the old
+  // 150 wpm estimate made a "3-minute" video render ~2:15 and a
+  // "25-minute" script render ~20:05.
+  assert.equal(WORDS_PER_MINUTE, 185);
+  assert.equal(MAX_WORDS, 5000);
+  const fifty = 'word '.repeat(50).trim();
+  assert.ok(Math.abs(shotDurationSeconds(fifty) - (50 / 185) * 60) < 0.01, `50-word shot must be ~16.2 s, got ${shotDurationSeconds(fifty)}`);
+  const oneMin = 'word '.repeat(185).trim();
+  assert.ok(Math.abs(shotDurationSeconds(oneMin) - 60) < 0.01, `185-word shot must be ~60 s, got ${shotDurationSeconds(oneMin)}`);
+  // A true 25-minute video (~4,625 words at 185 wpm) now fits under the cap.
+  assert.ok(25 * WORDS_PER_MINUTE < MAX_WORDS, '25 min of words must fit under MAX_WORDS');
 });
 
 test('named voices: 66 names, one distinct measured speaker each (0-244), all verified', () => {
