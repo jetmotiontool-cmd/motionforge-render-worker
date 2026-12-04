@@ -33,7 +33,7 @@
 //
 // Free-tier rules enforced here:
 //   * One render at a time (Render free is <1 CPU / 512 MB RAM).
-//   * Script cap 4,000 words (25 min @ 150 wpm = 3,750).
+//   * Script cap 5,000 words (25 min @ 185 wpm ≈ 4,625).
 //   * Files expire after 48 h, like JetMotion; no persistent disk.
 //   * Optional API key: set RENDER_API_KEY in the Render dashboard and the
 //     tool must send it as X-Api-Key. If it is NOT set the endpoints are
