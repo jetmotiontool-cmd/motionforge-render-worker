@@ -71,7 +71,7 @@ test('openverse preference: >=1200px wide first, then wider, landscape before po
   assert.equal(MIN_PREFERRED_WIDTH, 1200);
   const sorted = sortImagesByPreference([
     { url: 'a', width: 314, height: 500 },   // small portrait (the old bug case)
-    { url: 'b', width: 226, height: 240 },  // small near-square
+    { url: 'b', width: 226, height: 240 },   // small near-square
     { url: 'c', width: 1024, height: 768 },  // large landscape, still below 1200
     { url: 'd', width: 900, height: 1200 },  // large portrait, still below 1200
     { url: 'e', width: 0, height: 0 },       // unknown dimensions
@@ -101,17 +101,35 @@ test('openverse relevance: substring matches do not score ("pressed" is not "pre
 });
 
 test('openverse search: generic topic words are dropped from the query', async () => {
-  let seenUrl = '';
+  const seenUrls = [];
   const stub = async (url) => {
-    seenUrl = String(url);
+    seenUrls.push(String(url));
     return { status: 200, ok: true, json: async () => ({ result_count: 0, results: [] }) };
   };
   // count 7 avoids the live test's cached "printing press::5" entry.
+  // The stub returns 0 results, so the keyword fallback runs after the
+  // first call — assert on the FIRST url, which is the full query.
   await searchImages('printing press history', 7, { fetchFn: stub });
-  assert.ok(seenUrl.includes('q=printing%20press'), `query should be "printing press", got ${seenUrl}`);
-  assert.ok(!seenUrl.includes('history'), `query must not contain "history": ${seenUrl}`);
-  assert.ok(seenUrl.includes('size=large'), 'query must ask for large images');
-  assert.ok(seenUrl.includes('aspect_ratio=wide'), 'query must ask for wide images');
+  assert.ok(seenUrls[0].includes('q=printing%20press'), `first query should be "printing press", got ${seenUrls[0]}`);
+  assert.ok(!seenUrls[0].includes('history'), `query must not contain "history": ${seenUrls[0]}`);
+  assert.ok(seenUrls[0].includes('size=large'), 'query must ask for large images');
+  assert.ok(seenUrls[0].includes('aspect_ratio=wide'), 'query must ask for wide images');
+});
+
+test('openverse search: zero results fall back to fewer keywords', async () => {
+  const seenUrls = [];
+  const whale = { id: 'w1', title: 'Whale Ocean', url: 'https://example.com/whale.jpg', width: 2000, height: 1200, license: 'by', creator: 'Someone', tags: [{ name: 'whale' }, { name: 'ocean' }] };
+  const stub = async (url) => {
+    seenUrls.push(String(url));
+    // Full 3-word query finds nothing (2026-12-04 live: "whale ocean
+    // smiling" -> 0 results); the 2-word fallback finds whales.
+    const empty = String(url).includes('q=whale%20ocean%20smiling');
+    return { status: 200, ok: true, json: async () => (empty ? { result_count: 0, results: [] } : { result_count: 240, results: [whale] }) };
+  };
+  const { images } = await searchImages('Whale in ocean smiling', 5, { fetchFn: stub });
+  assert.equal(images.length, 1);
+  assert.equal(images[0].url, 'https://example.com/whale.jpg');
+  assert.ok(seenUrls.some((u) => u.includes('q=whale%20ocean&page_size')), 'fallback query "whale ocean" should have been tried');
 });
 
 test('openverse download retry: succeeds after transient failures, throws after 3 attempts', async () => {
