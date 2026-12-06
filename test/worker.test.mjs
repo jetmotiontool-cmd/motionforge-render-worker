@@ -10,7 +10,7 @@ import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { searchImages, sortImagesByPreference, MIN_PREFERRED_WIDTH, topicKeywords, relevanceScore, isDiagramTitle, keywordHitCount, downloadImageWithRetry } from '../lib/openverse.js';
 import { listVoices, getVoice, NAMED_VOICES, getNamedVoice, listNamedVoices, isValidSpeaker, resolveRenderVoice } from '../lib/voices.js';
-import { WORDS_PER_MINUTE, MAX_WORDS, splitShots, shotDurationSeconds, buildSrt, splitPhrases, wrapPhrase, buildCaptionEntries, buildKaraokeWindows, karaokeAss, assColour, KARAOKE_WINDOW_WORDS, MIN_BRIGHTNESS, isBrightEnough, brightnessEq, pickBrightImages, measureMeanBrightness, isFaceMode, faceZoomFilter, FACE_ZOOM_MAX, FACE_ZOOM_PER_SHOT, FACE_ZOOM_PULSE, isGifBuffer, isGifFile, segmentInputArgs, synthesizeSample, SAMPLE_TEXT } from '../lib/render.js';
+import { WORDS_PER_MINUTE, MAX_WORDS, splitShots, shotDurationSeconds, buildSrt, splitPhrases, wrapPhrase, buildCaptionEntries, buildKaraokeWindows, karaokeAss, assColour, KARAOKE_WINDOW_WORDS, MIN_BRIGHTNESS, isBrightEnough, brightnessEq, pickBrightImages, measureMeanBrightness, isFaceMode, faceZoomFilter, FACE_ZOOM_MAX, FACE_ZOOM_PER_SHOT, FACE_ZOOM_PULSE, isGifBuffer, isGifFile, segmentInputArgs, synthesizeSample, SAMPLE_TEXT, MAX_IMAGE_WIDTH, probeImageSize, downscaleImageForRender } from '../lib/render.js';
 
 /** Mean absolute pixel difference between two same-size images (0 = identical). */
 function meanAbsFrameDiff(a, b) {
@@ -305,6 +305,52 @@ test('brightness measurement: FFmpeg mean luma separates a dark from a bright im
   assert.ok(darkMean != null && darkMean < MIN_BRIGHTNESS, `dark image must measure < ${MIN_BRIGHTNESS}, got ${darkMean}`);
   assert.ok(brightMean != null && brightMean >= MIN_BRIGHTNESS, `bright image must measure >= ${MIN_BRIGHTNESS}, got ${brightMean}`);
   assert.equal(await measureMeanBrightness(path.join(dir, 'no-such-file.jpg')), null, 'missing file must measure null, not throw');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('downscale on download: 6000px still shrinks to <=1920px, small stills and GIFs untouched', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mf-downscale-'));
+  // A 6000x4000 still like the ones Openverse returns (verified
+  // 2026-12-02: largest 6000x4000) — the OOM suspect of 2026-12-05.
+  const big = path.join(dir, 'big.jpg');
+  execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=6000x4000:rate=1', '-frames:v', '1', '-q:v', '3', '-y', big]);
+  const bigBefore = fs.statSync(big).size;
+  const bigRes = await downscaleImageForRender(big);
+  const bigAfter = await probeImageSize(big);
+  console.log(`  downscale: big 6000x4000 (${(bigBefore / 1024).toFixed(0)} KB) -> ${bigAfter.width}x${bigAfter.height} (${(fs.statSync(big).size / 1024).toFixed(0)} KB), downscaled=${bigRes.downscaled}`);
+  assert.equal(bigRes.downscaled, true, 'a 6000px still must be downscaled');
+  assert.equal(bigRes.widthBefore, 6000);
+  assert.equal(bigAfter.width, MAX_IMAGE_WIDTH, `long side must be ${MAX_IMAGE_WIDTH}px`);
+  assert.equal(bigAfter.height, 1280, 'aspect ratio must be kept (6000x4000 -> 1920x1280)');
+  assert.ok(fs.statSync(big).size < bigBefore, 'downscaled file must be smaller');
+  // A 1200x800 still is already within the cap: no re-encode, no loss.
+  const small = path.join(dir, 'small.jpg');
+  execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=1200x800:rate=1', '-frames:v', '1', '-q:v', '3', '-y', small]);
+  const smallBytes = fs.readFileSync(small);
+  const smallRes = await downscaleImageForRender(small);
+  assert.equal(smallRes.downscaled, false, 'a 1200px still must not be touched');
+  assert.deepEqual(fs.readFileSync(small), smallBytes, 'small file bytes must be unchanged');
+  // A portrait 4000x6000 still: the LONG side (height) caps at 1920.
+  const tall = path.join(dir, 'tall.jpg');
+  execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=4000x6000:rate=1', '-frames:v', '1', '-q:v', '3', '-y', tall]);
+  const tallRes = await downscaleImageForRender(tall);
+  const tallAfter = await probeImageSize(tall);
+  assert.equal(tallRes.downscaled, true, 'a 4000x6000 still must be downscaled');
+  assert.equal(tallAfter.height, MAX_IMAGE_WIDTH, 'portrait long side must cap at 1920px');
+  assert.equal(tallAfter.width, 1280, 'portrait aspect ratio must be kept (4000x6000 -> 1280x1920)');
+  // An animated GIF is left alone — re-encoding would kill the animation.
+  const gif = path.join(dir, 'anim.gif');
+  execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=c=0x808080:s=800x800:d=1', '-vf', 'drawbox=x=100:y=300:w=200:h=200:color=black:t=fill', '-frames:v', '1', '-y', path.join(dir, 'g0.png')]);
+  execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=c=0x808080:s=800x800:d=1', '-vf', 'drawbox=x=300:y=300:w=200:h=200:color=black:t=fill', '-frames:v', '1', '-y', path.join(dir, 'g1.png')]);
+  execFileSync('ffmpeg', ['-v', 'error', '-framerate', '10', '-i', path.join(dir, 'g%d.png'), '-y', gif]);
+  const gifBytes = fs.readFileSync(gif);
+  const gifRes = await downscaleImageForRender(gif);
+  assert.equal(gifRes.downscaled, false, 'a GIF must not be downscaled');
+  assert.deepEqual(fs.readFileSync(gif), gifBytes, 'GIF bytes must be unchanged');
+  // Fail open: a missing file never throws.
+  const missingRes = await downscaleImageForRender(path.join(dir, 'no-such-file.jpg'));
+  assert.equal(missingRes.downscaled, false, 'a missing file must fail open, not throw');
+  assert.equal(await probeImageSize(path.join(dir, 'no-such-file.jpg')), null, 'missing file probes null');
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
