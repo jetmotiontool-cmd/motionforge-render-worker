@@ -15,4 +15,4 @@ COPY scripts/download-voices.sh ./scripts/
 RUN chmod +x scripts/download-voices.sh && ./scripts/download-voices.sh
 ENV NODE_ENV=production PIPER_BIN=./bin/piper VOICE_DIR=./voices
 EXPOSE 3000
-CMD ["node", "server.js"]
+CMD ["node", "--max-old-space-size=256", "server.js"]
