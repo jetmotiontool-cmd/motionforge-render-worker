@@ -12,7 +12,12 @@ services:
     buildCommand: |
       chmod +x scripts/download-voices.sh
       ./scripts/download-voices.sh
-    startCommand: node server.js
+    startCommand: node --max-old-space-size=256 server.js
+    # --max-old-space-size=256 (2026-12-06): V8 sizes its heap from the
+    # HOST's RAM, not the container's 512 MB — without a cap it can grow
+    # the heap past the container limit and get OOM-killed. 256 MB is
+    # far above the ~13 MB heap this worker actually uses; it is a
+    # guardrail, not a tuning knob.
     healthCheckPath: /health
     envVars:
       - key: NODE_ENV
