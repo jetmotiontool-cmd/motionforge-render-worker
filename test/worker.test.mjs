@@ -10,7 +10,7 @@ import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { searchImages, sortImagesByPreference, MIN_PREFERRED_WIDTH, MAX_POOL_IMAGES, topicKeywords, relevanceScore, isDiagramTitle, keywordHitCount, downloadImageWithRetry } from '../lib/openverse.js';
 import { listVoices, getVoice, NAMED_VOICES, getNamedVoice, listNamedVoices, isValidSpeaker, resolveRenderVoice } from '../lib/voices.js';
-import { WORDS_PER_MINUTE, MAX_WORDS, splitShots, shotDurationSeconds, buildSrt, splitPhrases, wrapPhrase, buildCaptionEntries, buildKaraokeWindows, karaokeAss, assColour, KARAOKE_WINDOW_WORDS, MIN_BRIGHTNESS, isBrightEnough, brightnessEq, pickBrightImages, measureMeanBrightness, isFaceMode, faceZoomFilter, FACE_ZOOM_MAX, FACE_ZOOM_PER_SHOT, FACE_ZOOM_PULSE, DOC_ZOOM_MAX, docZoomFilter, isGifBuffer, isGifFile, segmentInputArgs, synthesizeSample, SAMPLE_TEXT, MAX_IMAGE_WIDTH, probeImageSize, downscaleImageForRender } from '../lib/render.js';
+import { WORDS_PER_MINUTE, MAX_WORDS, splitShots, shotDurationSeconds, buildSrt, splitPhrases, wrapPhrase, buildCaptionEntries, buildKaraokeWindows, karaokeAss, assColour, KARAOKE_WINDOW_WORDS, MIN_BRIGHTNESS, isBrightEnough, brightnessEq, pickBrightImages, measureMeanBrightness, isFaceMode, faceZoomFilter, FACE_ZOOM_MAX, FACE_ZOOM_PER_SHOT, FACE_ZOOM_PULSE, DOC_ZOOM_MAX, docZoomFilter, docShotZooms, docStaticFilter, isGifBuffer, isGifFile, segmentInputArgs, synthesizeSample, SAMPLE_TEXT, MAX_IMAGE_WIDTH, probeImageSize, downscaleImageForRender } from '../lib/render.js';
 
 /** Mean absolute pixel difference between two same-size images (0 = identical). */
 function meanAbsFrameDiff(a, b) {
@@ -507,7 +507,35 @@ test('documentary: subtle drift zoom moves the photo slightly (FFmpeg, measured,
     assert.ok(diff <= 40, `doc zoom ${label} must stay subtle, mean abs diff ${diff} > 40 (face zoom is 85 on the same protocol)`);
     assert.notEqual(fs.readFileSync(f0).toString('hex'), fs.readFileSync(f1).toString('hex'), `doc zoom ${label} start and end frames must differ`);
   }
+  // A static documentary still measures exactly 0 — frames 1s vs 4s
+  // are identical at the suite's measurement resolution (1-byte mean
+  // abs diff). Byte-equality of the PNGs is NOT asserted: x264's lossy
+  // P-frames can differ by ±1 in a few pixels even for a static source.
+  const staticOut = path.join(dir, 'doc-static.mp4');
+  execFileSync('ffmpeg', ['-v', 'error', '-framerate', '25', '-loop', '1', '-i', img, '-vf', docStaticFilter(), '-t', '5', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-y', staticOut]);
+  const s0 = path.join(dir, 's-1.png');
+  const s1 = path.join(dir, 's-4.png');
+  execFileSync('ffmpeg', ['-v', 'error', '-ss', '1', '-i', staticOut, '-frames:v', '1', '-y', s0]);
+  execFileSync('ffmpeg', ['-v', 'error', '-ss', '4', '-i', staticOut, '-frames:v', '1', '-y', s1]);
+  const staticDiff = meanAbsFrameDiff(s0, s1);
+  console.log(`  doc static: mean abs frame diff 1s vs 4s = ${staticDiff}`);
+  assert.equal(staticDiff, 0, 'a static documentary still must not move at all');
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('documentary: drift zoom only on every 7th shot (0, 7, 14...), rest static', () => {
+  // 2026-12-06 user correction: JetMotion's stills are static — its
+  // movement is real footage at some places only. Our zoom is on every
+  // 7th documentary shot only; the rest render static.
+  const zoomed = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21].filter((i) => docShotZooms(i));
+  assert.deepEqual(zoomed, [0, 7, 14, 21]);
+  // Zoom direction (scene loop: docZoomIn = i % 2 === 0) still alternates
+  // across the zoomed shots: 0 in, 7 out, 14 in, 21 out...
+  assert.deepEqual(zoomed.map((i) => i % 2 === 0), [true, false, true, false]);
+  // The static filter is a plain scale/crop — no zoom expression in it.
+  assert.ok(!docStaticFilter().includes('eval=frame'), 'static filter must not zoom');
+  assert.ok(docStaticFilter().includes('scale=1920:1080:force_original_aspect_ratio=increase'), 'static filter must scale/crop to 1920x1080');
+  assert.ok(docStaticFilter().includes('format=yuv420p'), 'static filter must end in yuv420p');
 });
 
 test('face mode: an animated GIF keeps animating through the face filter (FFmpeg)', async () => {
