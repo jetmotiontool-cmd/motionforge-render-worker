@@ -8,9 +8,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
-import { searchImages, sortImagesByPreference, MIN_PREFERRED_WIDTH, topicKeywords, relevanceScore, isDiagramTitle, keywordHitCount, downloadImageWithRetry } from '../lib/openverse.js';
+import { searchImages, sortImagesByPreference, MIN_PREFERRED_WIDTH, MAX_POOL_IMAGES, topicKeywords, relevanceScore, isDiagramTitle, keywordHitCount, downloadImageWithRetry } from '../lib/openverse.js';
 import { listVoices, getVoice, NAMED_VOICES, getNamedVoice, listNamedVoices, isValidSpeaker, resolveRenderVoice } from '../lib/voices.js';
-import { WORDS_PER_MINUTE, MAX_WORDS, splitShots, shotDurationSeconds, buildSrt, splitPhrases, wrapPhrase, buildCaptionEntries, buildKaraokeWindows, karaokeAss, assColour, KARAOKE_WINDOW_WORDS, MIN_BRIGHTNESS, isBrightEnough, brightnessEq, pickBrightImages, measureMeanBrightness, isFaceMode, faceZoomFilter, FACE_ZOOM_MAX, FACE_ZOOM_PER_SHOT, FACE_ZOOM_PULSE, isGifBuffer, isGifFile, segmentInputArgs, synthesizeSample, SAMPLE_TEXT, MAX_IMAGE_WIDTH, probeImageSize, downscaleImageForRender } from '../lib/render.js';
+import { WORDS_PER_MINUTE, MAX_WORDS, splitShots, shotDurationSeconds, buildSrt, splitPhrases, wrapPhrase, buildCaptionEntries, buildKaraokeWindows, karaokeAss, assColour, KARAOKE_WINDOW_WORDS, MIN_BRIGHTNESS, isBrightEnough, brightnessEq, pickBrightImages, measureMeanBrightness, isFaceMode, faceZoomFilter, FACE_ZOOM_MAX, FACE_ZOOM_PER_SHOT, FACE_ZOOM_PULSE, DOC_ZOOM_MAX, docZoomFilter, isGifBuffer, isGifFile, segmentInputArgs, synthesizeSample, SAMPLE_TEXT, MAX_IMAGE_WIDTH, probeImageSize, downscaleImageForRender } from '../lib/render.js';
 
 /** Mean absolute pixel difference between two same-size images (0 = identical). */
 function meanAbsFrameDiff(a, b) {
@@ -132,6 +132,41 @@ test('openverse search: zero results fall back to fewer keywords', async () => {
   assert.ok(seenUrls.some((u) => u.includes('q=whale%20ocean&page_size')), 'fallback query "whale ocean" should have been tried');
 });
 
+test('openverse search: fetches a second page when the pool needs more than 20 images', async () => {
+  // 2026-12-06: a 3-min video at ~5 s per shot has ~32 shots, so the
+  // pool must grow past one 20-result page (cap 40 = two pages).
+  const seenUrls = [];
+  const page = (n) => Array.from({ length: 20 }, (_, i) => ({
+    id: `p${n}-${i}`, title: `Printing press photo ${n}-${i}`,
+    url: `https://example.com/press-${n}-${i}.jpg`, width: 2000, height: 1200,
+    license: 'by', creator: 'Someone', tags: [{ name: 'printing' }, { name: 'press' }],
+  }));
+  const stub = async (url) => {
+    seenUrls.push(String(url));
+    const p = Number(new URL(String(url)).searchParams.get('page') || 1);
+    const results = p === 1 ? page(1) : p === 2 ? page(2) : [];
+    return { status: 200, ok: true, json: async () => ({ result_count: 240, results }) };
+  };
+  const { images, resultCount } = await searchImages('printing press history pool', 40, { fetchFn: stub });
+  assert.equal(images.length, 40, `expected a 40-image pool, got ${images.length}`);
+  assert.equal(new Set(images.map((i) => i.url)).size, 40, 'pool images must be unique');
+  assert.equal(resultCount, 240);
+  assert.ok(seenUrls.some((u) => u.includes('page=1')), 'page 1 must have been fetched');
+  assert.ok(seenUrls.some((u) => u.includes('page=2')), 'page 2 must have been fetched');
+  assert.ok(!seenUrls.some((u) => u.includes('page=3')), 'a third page must never be fetched (pool cap 40)');
+  // A small pool still costs one page only.
+  const seenSmall = [];
+  const stubSmall = async (url) => {
+    seenSmall.push(String(url));
+    return { status: 200, ok: true, json: async () => ({ result_count: 240, results: page(1) }) };
+  };
+  const small = await searchImages('printing press history small', 10, { fetchFn: stubSmall });
+  assert.equal(small.images.length, 10);
+  assert.ok(!seenSmall.some((u) => u.includes('page=2')), 'a 10-image pool must not fetch page 2');
+  // The pool cap itself is 40.
+  assert.equal(MAX_POOL_IMAGES, 40);
+});
+
 test('openverse download retry: succeeds after transient failures, throws after 3 attempts', async () => {
   let calls = 0;
   const flaky = async () => {
@@ -176,7 +211,7 @@ test('captions: phrases are short (<=11 words) and wrap to <=2 lines of <=42 cha
   const srt = buildSrt([shot]);
   assert.ok(!srt.includes(shot), 'SRT must not contain the whole shot text at once');
   assert.ok(srt.includes('The printing press changed the world.'));
-  // Scaling rescales timings to the real narration length (~185 wpm).
+  // Scaling rescales timings to the real narration length (~150 wpm).
   const scaled = buildCaptionEntries([shot], 0.85);
   assert.ok(Math.abs(scaled[scaled.length - 1].end - entries[entries.length - 1].end * 0.85) < 0.01, 'scale must rescale end times');
 });
@@ -379,7 +414,8 @@ test('face mode: single supplied photo = face mode; documentary jobs stay static
   // Per-shot zoom 1.0 -> 1.08 over 13.2 s.
   const shot = faceZoomFilter(1, 1.08, 13.2);
   assert.ok(shot.includes('max(1,1+0.0800*min(t,13.2)/13.2+0.02*sin(2*t))'), `per-shot zoom expression: ${shot}`);
-  // Zoom never goes backwards and never starts below 1.
+  // Zoom never starts below 1x (end < start is allowed since 2026-12-06
+  // for the documentary zoom-out; only the 1x floor is enforced).
   assert.ok(faceZoomFilter(0.5, 0.8, 10).includes('max(1,1+0.0000*min(t,10)/10'), 'zoom start clamps to >= 1');
   // GIF sources get a 1 px avgblur (kills the per-frame dither shimmer
   // that blew a GIF face video up to 96 MB for 54 s); stills do not.
@@ -430,6 +466,50 @@ test('face mode: slow zoom-in visibly moves the photo (FFmpeg, measured, not eye
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('documentary: subtle drift zoom moves the photo slightly (FFmpeg, measured, not eyeballed)', async () => {
+  // docZoomFilter: 1.0x <-> 1.06x per ~5 s shot, alternating in/out.
+  // No pulse (a ±2% wobble would read as breathing on a 6% zoom).
+  assert.equal(DOC_ZOOM_MAX, 1.06);
+  const zoomIn = docZoomFilter(true, 5);
+  const zoomOut = docZoomFilter(false, 5);
+  assert.ok(!zoomIn.includes('zoompan') && !zoomOut.includes('zoompan'), 'doc zoom must not use zoompan');
+  assert.ok(zoomIn.includes('max(1,1+0.0600*min(t,5)/5)'), `zoom-in expression: ${zoomIn}`);
+  // Zoom-out is written as a subtraction, never `+-`: the `+-` form
+  // evaluates to ~1.0 for the whole shot (measured 2026-12-06 — the
+  // zoom-out barely moved, full-range diff 11 vs 40 for zoom-in).
+  assert.ok(zoomOut.includes('max(1,1.06-0.0600*min(t,5)/5)'), `zoom-out expression: ${zoomOut}`);
+  assert.ok(!zoomOut.includes('+-'), 'zoom-out must not use the +- form');
+  assert.ok(!zoomIn.includes('sin(2*t)') && !zoomOut.includes('sin(2*t)'), 'doc zoom must have no breathing pulse');
+  assert.ok(zoomIn.includes('crop=1920:1080') && zoomIn.includes('setsar=1'), 'doc zoom must crop back to 1920x1080, SAR 1:1');
+  assert.ok(zoomOut.includes('format=yuv420p'), 'doc zoom must end in yuv420p');
+
+  // Measured movement (testsrc, same protocol as the face test):
+  // zoom-in 1s vs 4s = 21, zoom-out = 3 — both > 0 (moving) and far
+  // below the face zoom's 85 on the same 5 s / 1s-vs-4s protocol, so
+  // the drift is subtle, not dramatic. On a real photo the same
+  // measurement is 10-15 (vs 0 static). The zoom-out reads smaller
+  // on testsrc's fine lines; a square test (a 200 px box measures
+  // 200 -> 210 px zooming in, 212 -> 200 px zooming out over 5 s)
+  // proves both directions ramp the same magnitude.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mf-doczoom-'));
+  const img = path.join(dir, 'doc.png');
+  execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=1920x1080:rate=1', '-frames:v', '1', '-y', img]);
+  for (const [label, zoomInFlag] of [['in', true], ['out', false]]) {
+    const out = path.join(dir, `doc-${label}.mp4`);
+    execFileSync('ffmpeg', ['-v', 'error', '-framerate', '25', '-loop', '1', '-i', img, '-vf', docZoomFilter(zoomInFlag, 5), '-t', '5', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-y', out]);
+    const f0 = path.join(dir, `d-${label}-1.png`);
+    const f1 = path.join(dir, `d-${label}-4.png`);
+    execFileSync('ffmpeg', ['-v', 'error', '-ss', '1', '-i', out, '-frames:v', '1', '-y', f0]);
+    execFileSync('ffmpeg', ['-v', 'error', '-ss', '4', '-i', out, '-frames:v', '1', '-y', f1]);
+    const diff = meanAbsFrameDiff(f0, f1);
+    console.log(`  doc zoom ${label}: mean abs frame diff 1s vs 4s = ${diff}`);
+    assert.ok(diff != null && diff >= 1, `doc zoom ${label} must move the photo, mean abs diff ${diff} < 1`);
+    assert.ok(diff <= 40, `doc zoom ${label} must stay subtle, mean abs diff ${diff} > 40 (face zoom is 85 on the same protocol)`);
+    assert.notEqual(fs.readFileSync(f0).toString('hex'), fs.readFileSync(f1).toString('hex'), `doc zoom ${label} start and end frames must differ`);
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test('face mode: an animated GIF keeps animating through the face filter (FFmpeg)', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mf-gif-'));
   // Build a 10-frame GIF: flat grey background, black square moving
@@ -457,32 +537,37 @@ test('face mode: an animated GIF keeps animating through the face filter (FFmpeg
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('shots: 150-word script splits into ~3 shots of ~16 s each', () => {
-  const script = Array.from({ length: 21 }, (_, i) => `Sentence number ${i + 1} adds five words here.`).join(' ');
+test('shots: ~150-word script splits into ~14 shots of ~4-5 s each (JetMotion parity)', () => {
+  const script = Array.from({ length: 14 }, (_, i) => `Sentence number ${i + 1} tells us how the old press worked daily.`).join(' ');
   const words = script.split(/\s+/).length;
-  assert.ok(words >= 140 && words <= 160, `expected ~150 words, got ${words}`);
+  assert.ok(words >= 145 && words <= 160, `expected ~150 words, got ${words}`);
   const shots = splitShots(script);
-  assert.ok(shots.length >= 2 && shots.length <= 4, `expected 2-4 shots, got ${shots.length}`);
+  // 14 eleven-word sentences, ~13 words per shot: one sentence per
+  // shot (two would be 22 words) = 14 shots of 11 words each.
+  assert.ok(shots.length >= 12 && shots.length <= 16, `expected 12-16 shots, got ${shots.length}`);
   for (const s of shots) {
     const d = shotDurationSeconds(s);
-    assert.ok(d >= 3 && d <= 30, `shot duration ${d}s out of range`);
+    assert.ok(d >= 3 && d <= 6, `shot duration ${d}s out of ~5 s range`);
   }
   const srt = buildSrt(shots);
   assert.match(srt, /00:00:00,000 --> /);
   assert.ok(srt.includes(shots[0].slice(0, 20)));
 });
 
-test('duration sizing: 185 wpm assumption — a 50-word shot is ~16 s, cap is 5000 words', () => {
-  // Piper measured 172-188 wpm across renders (2026-12-01/04); the old
-  // 150 wpm estimate made a "3-minute" video render ~2:15 and a
+test('duration sizing: 150 wpm assumption — a 13-word shot is ~5 s, cap is 5000 words', () => {
+  // 2026-12-06: roles are lengthScale-slowed; MEASURED on continuous
+  // text (83-word script, all six roles): 145-157 wpm effective, so
+  // planning at 150 wpm makes a "3-minute" script actually render
+  // ~3 minutes (within ~4% for every role). The old 185 wpm estimate
+  // made a "3-minute" video render ~2:15 at 150 wpm planning, and a
   // "25-minute" script render ~20:05.
-  assert.equal(WORDS_PER_MINUTE, 185);
+  assert.equal(WORDS_PER_MINUTE, 150);
   assert.equal(MAX_WORDS, 5000);
-  const fifty = 'word '.repeat(50).trim();
-  assert.ok(Math.abs(shotDurationSeconds(fifty) - (50 / 185) * 60) < 0.01, `50-word shot must be ~16.2 s, got ${shotDurationSeconds(fifty)}`);
-  const oneMin = 'word '.repeat(185).trim();
-  assert.ok(Math.abs(shotDurationSeconds(oneMin) - 60) < 0.01, `185-word shot must be ~60 s, got ${shotDurationSeconds(oneMin)}`);
-  // A true 25-minute video (~4,625 words at 185 wpm) now fits under the cap.
+  const thirteen = 'word '.repeat(13).trim();
+  assert.ok(Math.abs(shotDurationSeconds(thirteen) - (13 / 150) * 60) < 0.01, `13-word shot must be ~5.2 s, got ${shotDurationSeconds(thirteen)}`);
+  const oneMin = 'word '.repeat(150).trim();
+  assert.ok(Math.abs(shotDurationSeconds(oneMin) - 60) < 0.01, `150-word shot must be ~60 s, got ${shotDurationSeconds(oneMin)}`);
+  // A true 25-minute video (3,750 words at 150 wpm) fits under the cap.
   assert.ok(25 * WORDS_PER_MINUTE < MAX_WORDS, '25 min of words must fit under MAX_WORDS');
 });
 
@@ -521,9 +606,11 @@ test('named voices: 66 names, one distinct measured speaker each (0-244), all ve
 });
 
 test('speaker override: resolveRenderVoice uses the override, rejects invalid', () => {
-  // Override wins; role keeps its model + lengthScale.
-  assert.deepEqual(resolveRenderVoice('warm-female', 40), { voiceId: 'warm-female', model: 'en_US-clean100-medium', speaker: 40, lengthScale: 1 });
-  assert.deepEqual(resolveRenderVoice('documentary-male', 118), { voiceId: 'documentary-male', model: 'en_US-clean100-medium', speaker: 118, lengthScale: 1 });
+  // Override wins; role keeps its model + lengthScale (2026-12-06:
+  // roles are slowed to ~150 wpm effective: warm-female 1.14,
+  // documentary-male 1.18).
+  assert.deepEqual(resolveRenderVoice('warm-female', 40), { voiceId: 'warm-female', model: 'en_US-clean100-medium', speaker: 40, lengthScale: 1.14 });
+  assert.deepEqual(resolveRenderVoice('documentary-male', 118), { voiceId: 'documentary-male', model: 'en_US-clean100-medium', speaker: 118, lengthScale: 1.18 });
   // No override: the role's own speaker.
   assert.equal(resolveRenderVoice('warm-female', null).speaker, 40);
   assert.equal(resolveRenderVoice('warm-female', undefined).speaker, 40);
@@ -540,6 +627,35 @@ test('speaker override: resolveRenderVoice uses the override, rejects invalid', 
   assert.equal(isValidSpeaker(245), false);
   // Unknown role falls back to the documentary default, like getVoice(null).
   assert.equal(resolveRenderVoice('no-such-voice', null).voiceId, 'documentary-male');
+});
+
+test('voices: every role is slowed to a calm ~145-157 wpm on continuous text', () => {
+  // lengthScale per role (2026-12-06 slowdown). The effective pace was
+  // MEASURED on an 83-word continuous script (local Piper, all six
+  // roles): documentary-male 144.6, warm-female 151.6, newsreader 148.7,
+  // storyteller 144.6, older-authoritative 156.5, grandpa 146.8 wpm.
+  // Single-sentence measurements read faster and must NOT be used to
+  // derive the pace (documentary-male: 188 wpm on one sentence vs
+  // ~162 wpm on continuous text at lengthScale 1.0).
+  const expected = {
+    'documentary-male': 1.18,
+    'warm-female': 1.14,
+    newsreader: 1.24,
+    storyteller: 1.08,
+    'older-authoritative': 1.0,
+    grandpa: 1.19,
+  };
+  for (const [id, ls] of Object.entries(expected)) {
+    const v = getVoice(id);
+    assert.ok(v, `role ${id} must exist`);
+    assert.equal(v.lengthScale, ls, `${id} lengthScale must be ${ls}, got ${v.lengthScale}`);
+  }
+  // The optional LibriTTS-R pool mirrors the same per-role pace.
+  for (const id of Object.keys(expected)) {
+    const v = getVoice(`libritts-${id}`);
+    assert.ok(v, `optional role libritts-${id} must exist`);
+    assert.equal(v.lengthScale, getVoice(id).lengthScale, `libritts-${id} must mirror the Clean 100 role pace`);
+  }
 });
 
 test('sample synthesis: synthesizeSample returns a real WAV for a female and a male speaker', async () => {
@@ -618,6 +734,16 @@ test('server: /sample returns real WAVs, /voices lists 66 named voices, /render 
     const maleWav = await checkWav(`${base}/sample?speaker=0`, 0);
     assert.notEqual(femaleWav.toString('hex'), maleWav.toString('hex'), 'female and male samples must differ');
     await checkWav(`${base}/sample`, 0); // default = documentary-male
+
+    // Preview pace matches render pace (2026-12-06): the same speaker
+    // through ?voiceId= (role lengthScale 1.18) is slower than through
+    // a bare ?speaker= (lengthScale 1.0). WAVs are 16-bit mono 22050 Hz.
+    const wavDuration = (buf) => (buf.length - 44) / 2 / 22050;
+    const plainWav = await checkWav(`${base}/sample?speaker=0`, 0);
+    const roleWav = await checkWav(`${base}/sample?voiceId=documentary-male`, 0);
+    const ratio = wavDuration(roleWav) / wavDuration(plainWav);
+    console.log(`  sample pace: plain=${wavDuration(plainWav).toFixed(2)}s, role=${wavDuration(roleWav).toFixed(2)}s, ratio=${ratio.toFixed(2)}`);
+    assert.ok(ratio > 1.05 && ratio < 1.4, `role sample must be ~18% longer than the plain sample, ratio ${ratio.toFixed(2)}`);
 
     for (const bad of ['300', '-1', '40.5', 'abc']) {
       const r = await fetch(`${base}/sample?speaker=${bad}`);
