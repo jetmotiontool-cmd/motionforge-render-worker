@@ -33,7 +33,7 @@
 //
 // Free-tier rules enforced here:
 //   * One render at a time (Render free is <1 CPU / 512 MB RAM).
-//   * Script cap 5,000 words (25 min @ 185 wpm ≈ 4,625).
+//   * Script cap 5,000 words (25 min @ 150 wpm = 3,750).
 //   * Files expire after 48 h, like JetMotion; no persistent disk.
 //   * Optional API key: set RENDER_API_KEY in the Render dashboard and the
 //     tool must send it as X-Api-Key. If it is NOT set the endpoints are
@@ -163,11 +163,22 @@ const server = http.createServer(async (req, res) => {
     // Real-voice preview: one short sentence as a WAV. Resolve the
     // speaker from ?speaker=N first, then ?name=<tool name>, then
     // ?voiceId=<role id>; default is the documentary-male speaker.
+    // The preview pace matches the render pace: when a voiceId is
+    // given (the tool sends it with ?name=), the sample is synthesised
+    // with that role's lengthScale (2026-12-06: roles are slowed to
+    // ~150 wpm effective). A bare ?speaker= has no role, so it uses
+    // 1.0. An unknown voiceId is ignored for pace (never fails a
+    // preview whose speaker already resolved).
     // Protected by the API key like /render — synthesis costs compute.
     if (req.method === 'GET' && url.pathname === '/sample') {
       if (!requireKey(req, res)) return;
       let speaker = null;
       let name = null;
+      let lengthScale = 1.0;
+      if (url.searchParams.has('voiceId')) {
+        const role = getVoice(url.searchParams.get('voiceId'));
+        if (role) lengthScale = role.lengthScale;
+      }
       if (url.searchParams.has('speaker')) {
         const n = Number(url.searchParams.get('speaker'));
         if (!isValidSpeaker(n)) return send(res, 400, { error: 'invalid_speaker', note: 'speaker must be an integer Clean 100 id, 0-244' });
@@ -188,7 +199,7 @@ const server = http.createServer(async (req, res) => {
       }
       const text = (url.searchParams.get('text') || SAMPLE_TEXT).slice(0, 200);
       let wav;
-      try { wav = await synthesizeSample(speaker, text); }
+      try { wav = await synthesizeSample(speaker, text, lengthScale); }
       catch (err) { return send(res, 500, { error: 'sample_failed', detail: String(err.message || err).slice(0, 300) }); }
       res.writeHead(200, {
         'Content-Type': 'audio/wav',
