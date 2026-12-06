@@ -58,7 +58,7 @@ model is present.
 | GET | `/download/:id/captions` | `captions.srt` |
 | GET | `/download/:id/attributions` | `attributions.json` (licence + creator per image) |
 
-Rules: script 20–5,000 words (25 min @ 185 wpm ≈ 4,625); one render at a
+Rules: script 20–5,000 words (25 min @ 150 wpm = 3,750); one render at a
 time; files **expire after 48 hours, like JetMotion**, then are deleted;
 job files live in `os.tmpdir()` and are lost on spin-down/redeploy (free
 tier has no persistent disk — the tool must tell users to download promptly).
