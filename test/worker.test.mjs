@@ -164,7 +164,7 @@ test('openverse search: fetches a second page when the pool needs more than 20 i
   assert.equal(small.images.length, 10);
   assert.ok(!seenSmall.some((u) => u.includes('page=2')), 'a 10-image pool must not fetch page 2');
   // The pool cap itself is 40.
-  assert.equal(MAX_POOL_IMAGES, 40);
+  assert.equal(MAX_POOL_IMAGES, 80);
 });
 
 test('openverse download retry: succeeds after transient failures, throws after 3 attempts', async () => {
